@@ -156,6 +156,17 @@ def links_of(em: dict, person: dict, key: str = "links") -> list:
     return [x for x in em.get(key) or [] if x["person"] == person["id"]]
 
 
+def erasure_tables(em: dict) -> list:
+    """Tables an erasure request changes, in order: each person's own table, the tables of links that are
+    deleted or anonymised, and the session tables (sessions are revoked). Kept and reported links are left out."""
+    out = []
+    for p in em.get("people") or []:
+        out.append(p["table"])
+        out += [ln["path"][0]["table"] for ln in links_of(em, p) if ln["on_erasure"] in ("delete", "anonymise")]
+        out += [s["path"][0]["table"] for s in links_of(em, p, "session_tables")]
+    return list(dict.fromkeys(t for t in out if t))
+
+
 def _end_map(person: dict, path: list, person_rows: list) -> dict:
     """{value at the path's end (as text): person id} for the given people."""
     end = (path[-1]["to_table"], path[-1]["to_column"])

@@ -93,6 +93,25 @@ class BuildPlan(unittest.TestCase):
         self.assertEqual(pages["breach"]["off"][0]["text"], "2 of 8 checks are off: see the list")
         self.assertEqual(pages["datamap"]["off"][0]["part"], "who_reads")
 
+    def test_unnamed_event_turns_its_detector_off(self):
+        f = copy.deepcopy(FULL)
+        for d in f["detectors"]:
+            if d["id"] == "D5":
+                d["event"] = "A staff member opened the full list of people at once"
+        out = pp.build_plan(f, "2026-12-06T10:00:00Z", "edit")
+        self.assertEqual(pp.check_page_plan(out), [])
+        d5 = next(d for d in out["detectors"] if d["id"] == "D5")
+        self.assertFalse(d5["on"])
+        self.assertEqual([(m["need"], m["fix_step"]) for m in d5["missing"]], [("event_mapping", "pages")])
+        self.assertIn("opened the full list", d5["missing"][0]["text"])
+        breach = next(p for p in out["pages"] if p["id"] == "breach")
+        self.assertEqual((breach["state"], breach["off"][0]["fix_step"]), ("limited", "pages"))
+
+    def test_unnamed_event_and_no_logs_lists_both(self):
+        dets_in = [dict(d, event="list viewed") if d["id"] == "D5" else d for d in copy.deepcopy(FULL["detectors"])]
+        pages, dets, _ = self.plan(app_logs={"state": "off"}, detectors=dets_in)
+        self.assertEqual([m["need"] for m in dets["D5"]["missing"]], ["app_logs", "event_mapping"])
+
     def test_database_down_and_no_people(self):
         pages, _, out = self.plan(database={"state": "error", "tables": 0, "kind": "MySQL"})
         self.assertEqual(pages["consent"]["missing"][0]["fix_step"], "connect")
