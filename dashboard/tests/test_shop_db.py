@@ -172,5 +172,44 @@ class Lookup(unittest.TestCase):
         self.assertIn("no email column", str(e.exception))
 
 
+class StubConnector:
+    """Records what ShopDB asks for; refuses what PostgREST can't parse, as Supabase does."""
+
+    def __init__(self):
+        self.asked = []
+
+    def select(self, table, columns="*", where=None, order=None, limit=None, offset=0):
+        self.asked.append(columns)
+        if columns != "*" and any("(" in c or "." in c for c in columns):
+            raise AssertionError(f"Supabase can't parse {columns}")
+        return [{"id": 1, "consent_notice_version(2)": "v2", "2.Terms_updated_at(2)": "x", "other": 5}]
+
+    def primary_key(self, table):
+        return ["id"]
+
+
+class OddColumnNames(unittest.TestCase):
+    """ShopSmart has columns like consent_notice_version(2): Supabase gets select=* and the columns are kept here."""
+
+    def setUp(self):
+        import os
+        os.environ["ODD_DB_KIND"] = "supabase"
+        self.db = shop_db.ShopDB("ODD_")
+        self.db._conn = StubConnector()
+
+    def test_odd_names_ask_for_everything(self):
+        rows = self.db.all_rows("customers", ["id", "consent_notice_version(2)"])
+        self.assertEqual(self.db.conn.asked, ["*"])
+        self.assertEqual(rows, [{"id": 1, "consent_notice_version(2)": "v2"}])
+
+    def test_plain_names_are_asked_for(self):
+        self.db.select("customers", ["id", "other"], limit=5)
+        self.assertEqual(self.db.conn.asked, [["id", "other"]])
+
+    def test_count_only_reads_no_rows(self):
+        self.assertEqual(self.db.select("customers", ["id"], limit=0), [])
+        self.assertEqual(self.db.conn.asked, [], "limit 0 never reaches the database")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

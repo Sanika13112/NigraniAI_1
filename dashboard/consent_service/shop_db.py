@@ -27,6 +27,7 @@ from connectors.compat import _legacy_filters_to_c4, page_all
 
 SCHEMA_TTL = 30          # seconds; a renamed or new table shows up within this
 IN_CHUNK = 500           # values per IN (...) list
+PLAIN_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TRANSIENT = re.compile(r"request failed|HTTP 5\d\d|timed? ?out|connection was lost|temporarily|reset by peer", re.I)
 
 
@@ -116,12 +117,32 @@ class ShopDB:
     def count(self, table: str, where=None) -> int:
         return self._call(self.conn.count, table, where)
 
+    def _ask(self, columns):
+        """(what to ask the database for, the columns to keep afterwards or None). Supabase can't parse column
+        names such as "consent_notice_version(2)" or "2.Terms_updated_at(2)" in a select list, so for those it
+        asks for every column and keeps the wanted ones here, as the old Supabase-only code did."""
+        if columns == "*" or columns is None:
+            return "*", None
+        cols = [c.strip() for c in columns.split(",")] if isinstance(columns, str) else list(columns)
+        if self.kind == "supabase" and not all(PLAIN_NAME.match(c) for c in cols):
+            return "*", cols
+        return cols, None
+
+    @staticmethod
+    def _keep(rows, cols):
+        return rows if cols is None else [{c: r.get(c) for c in cols} for r in rows]
+
     def select(self, table: str, columns="*", where=None, order=None, limit=None, offset=0) -> list[dict]:
-        return self._call(self.conn.select, table=table, columns=columns, where=where, order=order, limit=limit, offset=offset)
+        if limit is not None and int(limit) <= 0:          # a count-only request: no rows wanted
+            return []
+        ask, keep = self._ask(columns)
+        rows = self._call(self.conn.select, table=table, columns=ask, where=where, order=order, limit=limit, offset=offset)
+        return self._keep(rows, keep)
 
     def all_rows(self, table: str, columns="*", where=None) -> list[dict]:
         """Every matching row, 1,000 at a time in primary-key order."""
-        return self._call(page_all, self.conn, table, columns, where)
+        ask, keep = self._ask(columns)
+        return self._keep(self._call(page_all, self.conn, table, ask, where), keep)
 
     def rows_in(self, table: str, columns, column: str, values) -> list[dict]:
         """Rows whose `column` is one of `values`, in chunks so no IN list gets too long."""
