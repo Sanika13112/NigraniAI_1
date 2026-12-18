@@ -233,6 +233,92 @@ class VersionTwoDrafts(unittest.TestCase):
         self.assertFalse(sa._same_entity_map(v2, ref["entity_map"], "Customer"))
 
 
+class EditSetup(unittest.TestCase):
+    """Edit setup: the client folder changes as numbered versions; the rules floor carries renamed events."""
+
+    def setUp(self):
+        import shutil
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.folder = root / "clients" / "shopsmart"
+        shutil.copytree(DASHBOARD.parent / "clients" / "shopsmart", self.folder)
+        self.versions = root / "versions"
+        self.current = sa.folder_files(self.folder)
+        self.floor = CORE["breach"]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def as_draft(self):
+        strip = lambda d: {k: v for k, v in d.items() if k != "config_version"}
+        return {"client": strip(self.current["client.json"]), "entity_map": strip(self.current["entity-map.json"]),
+                "log_mapping": strip(self.current["log-mapping.json"]), "events": sa.current_events(self.floor)}
+
+    def test_unchanged_draft_gives_the_same_folder(self):
+        self.assertEqual(sa.current_events(self.floor), {"list_viewed": "CUSTOMER_LIST_VIEWED", "retention_job_failed": "retention_sweep_failed"})
+        d = sa.normalise_draft(self.as_draft())
+        self.assertEqual(sa.edited_files(self.current, d, self.floor), self.current)
+
+    def test_identity_is_kept_and_events_go_into_the_floor(self):
+        raw = self.as_draft()
+        raw["client"].update(name="ShopSmart India", client_id="other", template="healthcare")
+        raw["events"] = {"list_viewed": "ADMIN_CUSTOMERS_EXPORTED"}
+        new = sa.edited_files(self.current, sa.normalise_draft(raw), self.floor)
+        self.assertEqual((new["client.json"]["name"], new["client.json"]["client_id"], new["client.json"]["template"]),
+                         ("ShopSmart India", "shopsmart", "ecommerce"))
+        self.assertEqual(sa.current_events(new["default_breach.json"])["list_viewed"], "ADMIN_CUSTOMERS_EXPORTED")
+        self.assertEqual(sa.current_events(new["default_breach.json"])["retention_job_failed"], "retention_sweep_failed")
+
+    def test_versions_and_rollback(self):
+        sa.save_version(self.versions, self.current, {"by": "root", "note": "before"})
+        raw = self.as_draft()
+        raw["entity_map"]["linked"] = raw["entity_map"]["linked"][:3]
+        new = sa.edited_files(self.current, sa.normalise_draft(raw), self.floor)
+        sa.write_folder(self.folder, new, TEMPLATES)
+        e2 = sa.save_version(self.versions, new, {"by": "root", "note": "drop orders"})
+        self.assertEqual(e2["version"], 2)
+        self.assertEqual(e2["changes"], ["entity-map.json linked[Orders]: removed"])
+        self.assertEqual(cc.load_client(self.folder)["entity_map"]["links"][-1]["label"], "Reviews")
+        old = sa.folder_files(self.versions / "1")
+        sa.write_folder(self.folder, old, TEMPLATES)
+        e3 = sa.save_version(self.versions, old, {"by": "root", "note": "Rolled back to version 1", "restored": 1})
+        self.assertEqual(e3["changes"], ["entity-map.json linked[Orders]: added"])
+        self.assertEqual(sa.folder_files(self.folder), self.current)
+        self.assertEqual([v["version"] for v in sa.versions_index(self.versions)], [1, 2, 3])
+
+    def test_changes_name_list_items(self):
+        a = {"links": [{"label": "A", "on": 1}, {"label": "B", "on": 1}], "tags": ["x", "y"]}
+        b = {"links": [{"label": "B", "on": 2}, {"label": "C", "on": 1}], "tags": ["x", "z"]}
+        self.assertEqual(sa.json_changes(a, b, "f.json"),
+                         ["f.json links[A]: removed", "f.json links[B].on: 1 -> 2", "f.json links[C]: added", 'f.json tags[1]: "y" -> "z"'])
+
+    def test_a_folder_that_would_not_load_is_refused(self):
+        bad = dict(self.current)
+        bad["entity-map.json"] = {**bad["entity-map.json"], "principal": {"table": "customers"}}
+        with self.assertRaises(cc.ConfigError):
+            sa.write_folder(self.folder, bad, TEMPLATES)
+        self.assertEqual(sa.folder_files(self.folder), self.current, "nothing was written")
+        with self.assertRaises(sa.SetupError):
+            sa.write_folder(self.folder, self.current, Path(self.tmp.name) / "no-templates")
+
+    def test_removed_files_go_and_others_stay(self):
+        (self.folder / "notes.txt").write_text("kept")
+        extra = {**self.current, "default_breach.json": self.floor}
+        sa.write_folder(self.folder, extra, TEMPLATES)
+        self.assertTrue((self.folder / "default_breach.json").exists())
+        sa.write_folder(self.folder, self.current, TEMPLATES)
+        self.assertFalse((self.folder / "default_breach.json").exists())
+        self.assertTrue((self.folder / "notes.txt").exists())
+
+    def test_rules_to_review(self):
+        view = sa.entity_view(sa.normalise_draft(hotel_draft()))
+        policy = json.loads((TEMPLATES / "ecommerce" / "default_policy.json").read_text(encoding="utf-8"))
+        out = sa.rules_to_review(view, policy, {"tables": {"profiles": {}}})
+        self.assertIn("the policy still reads customers.id", out[0])
+        self.assertTrue(any("activity" in x and "customer_orders" in x for x in out))
+        self.assertIn("Data map: no purpose recorded yet for booking_guests", out)
+
+
 class LinkPaths(unittest.TestCase):
     def setUp(self):
         self.discovered = sa.describe_schema(HOTEL_SCHEMA, HOTEL_FKS)
@@ -293,6 +379,12 @@ class DryRun(unittest.TestCase):
         c = self.run_checks(data)
         self.assertFalse(c["links:customer:reviews"]["ok"])
         self.assertTrue(c["links:customer:bookings"]["ok"], "the other checks still run")
+
+    def test_consent_recorded_in_several_columns(self):
+        data = {k: [dict(r) for r in v] for k, v in self.data.items()}
+        data["profiles"][0]["notice_v1"], data["profiles"][1]["notice_v2"] = "v1", "v2"
+        c = {x["id"]: x for x in sa.dry_run_checks(self.DB(data), self.view, {"notice_version": ["notice_v1", "notice_v2"]}, {}, {})}
+        self.assertEqual(c["consent"]["text"], "2 of the 2 sampled have their consent recorded (notice_v1, notice_v2)")
 
     def test_rows_hidden_by_row_level_security(self):
         class Hidden(self.DB):
