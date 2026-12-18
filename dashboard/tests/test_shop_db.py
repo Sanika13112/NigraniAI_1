@@ -93,6 +93,13 @@ DATA = {
 }
 
 
+class Times(unittest.TestCase):
+    def test_a_time_without_a_zone_is_utc(self):
+        self.assertEqual(shop_db._ts("2026-01-02 10:00:00"), datetime(2026, 1, 2, 10, tzinfo=timezone.utc))
+        self.assertEqual(shop_db._ts("2026-01-02T10:00:00+05:30").utcoffset(), timedelta(hours=5, minutes=30))
+        self.assertIsNone(shop_db._ts("not a time"))
+
+
 class ErasureTables(unittest.TestCase):
     def test_from_the_entity_map(self):
         self.assertEqual(shop_db.erasure_tables(SHOP), ["customers", "addresses", "tokens"], "kept links are left out")

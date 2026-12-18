@@ -35,9 +35,10 @@ class ShopDB:
     """One read-only connector for the whole service, made on first use. Calls are retried twice on network
     failures and server errors (as the old Supabase-only code did); a real answer such as a missing table is not."""
 
-    def __init__(self, prefix: str = "SHOP_"):
+    def __init__(self, prefix: str = "SHOP_", conn=None, kind: str | None = None):
+        """conn/kind: an already open connector and its kind (the setup wizard's dry run), instead of the .env."""
         self.prefix = prefix
-        self._conn = None
+        self._conn, self._kind = conn, kind
         self._lock = threading.Lock()
         self._schema, self._schema_at = None, 0.0
 
@@ -47,7 +48,7 @@ class ShopDB:
 
     @property
     def kind(self) -> str:
-        return (self.setting("DB_KIND") or "supabase").lower()
+        return (self._kind or self.setting("DB_KIND") or "supabase").lower()
 
     def required_settings(self) -> dict:
         """{env name: value} that must be set for this kind of database."""
@@ -228,10 +229,13 @@ def rows_by_person(db: ShopDB, person: dict, path: list, person_rows: list, colu
 
 
 def _ts(v):
+    """A time from the database. One written without a zone (PostgreSQL `timestamp`, MySQL `DATETIME`) is taken
+    as UTC, so it compares with the zoned times other columns and databases give."""
     try:
-        return datetime.fromisoformat(str(v).replace("Z", "+00:00")) if v else None
+        t = datetime.fromisoformat(str(v).replace("Z", "+00:00")) if v else None
     except ValueError:
         return None
+    return t.replace(tzinfo=timezone.utc) if t and t.tzinfo is None else t
 
 
 def _key(label):

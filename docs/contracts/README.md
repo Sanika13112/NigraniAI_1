@@ -5,11 +5,12 @@ time against the contract and its example files instead of waiting for each othe
 
 | Contract | Owner | Used by | Status | Where |
 |---|---|---|---|---|
-| C1–C5 | Member 1 | everyone | in use | client folder (`dashboard/consent_service/client_config.py`), [log format](../log-format.md), setup API (`setup_api.py`) |
+| C1–C5 | Member 1 | everyone | in use | C1 client folder layout, C2 `client.json`, C3 entity map v1, C4 connector interface, C5 log mapping (`dashboard/consent_service/client_config.py`, `dashboard/connectors/`, [log format](../log-format.md)) |
 | **C6 Entity map v2** | Member 1 | Members 2, 4 | ready for review | [C6-entity-map-v2.md](C6-entity-map-v2.md) |
 | **C7 Page plan** | Member 1 | Member 4 | route live: `GET /api/capabilities` | [C7-page-plan.md](C7-page-plan.md) |
 | C8 Connector calls v2 | Member 2 | Member 1 | to write in week 1 | `C8-connector-calls-v2.md` |
 | C9 Database activity format | Member 3 | Members 1, 2 | to write in week 1 | `C9-database-activity.md` |
+| **C10 Setup API** | Member 1 | Member 4 | routes live (setup mode) | [C10-setup-api.md](C10-setup-api.md) |
 
 ## Rules
 
