@@ -4681,8 +4681,8 @@ ROUTE_ACTIONS = [
     ("POST", r"/api/breach/signals/\w+/\w+", "breach:TriageSignal"),
     ("POST", r"/api/incidents", "breach:CreateIncident"),
     ("PUT", r"/api/incidents/BR-[\w-]+", "breach:UpdateIncident"),
-    ("GET", r"/api/setup/(state|templates|log-status|events)", "setup:Read"),
-    ("POST", r"/api/setup/(test-db|discover|activate|dry-run)", "setup:Write"),
+    ("GET", r"/api/setup/(state|templates|log-status|events|versions)", "setup:Read"),
+    ("POST", r"/api/setup/(test-db|discover|activate|dry-run|apply|rollback)", "setup:Write"),
     ("POST", r"/api/setup/paths", "setup:Read"),
     ("PUT", r"/api/setup/draft", "setup:Write"),
 ]
@@ -4715,6 +4715,35 @@ def _setup_json(name):
     return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
 
 
+# Edit setup: once a client is set up, the wizard's routes work on an edit draft (data/setup/edit.json) and
+# POST /api/setup/apply replaces the client folder, keeping each version in data/setup/versions/.
+DRAFT_FILE = "draft.json" if SETUP_MODE else "edit.json"
+VERSIONS_DIR = SETUP_DIR / "versions"
+
+
+def current_as_draft():
+    """The client's setup as it is now, in the draft's shape (what Edit setup starts from)."""
+    files = setup_api.folder_files(CLIENT_CFG["dir"])
+    strip = lambda d: {k: v for k, v in (d or {}).items() if k != "config_version"}
+    fm = read_doc("policy").get("field_map") or {}
+    return {"step": 0, "client": strip(files.get("client.json")), "entity_map": strip(files.get("entity-map.json")),
+            "consent": {k: fm[k] for k in ("notice_version", "consented_at") if fm.get(k)},
+            "events": setup_api.current_events(baseline_of("breach")),
+            "log_mapping": strip(files.get("log-mapping.json")), "policy": {}, "retention": {}}
+
+
+def edit_draft(d):
+    """A saved edit draft, normalised, with what Edit setup can't change put back (client id, template, database)."""
+    draft = setup_api.normalise_draft(d)
+    draft["client"].update(client_id=CLIENT["client_id"], template=CLIENT["template"], database=dict(CLIENT["database"]))
+    return draft
+
+
+def edit_problems(draft):
+    problems = setup_api.check_draft(draft, setup_templates(), _setup_json("discover.json"))
+    return problems + setup_api.event_problems(draft.get("events"), setup_core()["breach"].get("events") or {})
+
+
 def setup_templates():
     return client_config.load_templates(client_config.templates_dir(CLIENT_CFG))
 
@@ -4731,7 +4760,7 @@ def setup_events():
     """The events the detectors watch, for the wizard's "Pages and alerts" step: what each means, which detectors
     need it, an example name and the name in the draft so far. An event left unnamed keeps its detectors off."""
     core = setup_core()["breach"]
-    named = (_setup_json("draft.json") or {}).get("events") or {}
+    named = (_setup_json(DRAFT_FILE) or (current_as_draft() if not SETUP_MODE else {})).get("events") or {}
     return {"events": [{"id": k, "text": v.get("text", ""), "example": v.get("example", ""), "name": named.get(k, ""),
                         "detectors": [d["id"] for d in core.get("detectors") or [] if d.get("event") == k]}
                        for k, v in (core.get("events") or {}).items()]}
@@ -4755,11 +4784,18 @@ def setup_paths(body):
 def setup_dry_run(body, token):
     """Wizard step 10: every page's reads run once on the real database with the saved draft, and the page
     plan activation would give. Needs the connection again (it is never stored); nothing is written."""
-    d = _setup_json("draft.json")
+    d = _setup_json(DRAFT_FILE)
     if not d:
         raise setup_api.SetupError("save the wizard's draft first")
-    draft = setup_api.normalise_draft(d)
-    problems, issues, sets, _ = setup_check(draft)
+    if SETUP_MODE:
+        draft = setup_api.normalise_draft(d)
+        problems, issues, sets, _ = setup_check(draft)
+    else:                                  # Edit setup: the live rules, with the draft's event names
+        draft, issues = edit_draft(d), []
+        problems = edit_problems(draft)
+        sets = {"retention": read_doc("retention"),
+                "breach": setup_api.name_events(baseline_of("breach"),
+                                                {k: v for k, v in (draft.get("events") or {}).items() if v}, keep_unnamed=True)}
     if problems or issues:
         return {"ready": False, "problems": problems + issues, "checks": [], "plan": None}
     view = setup_api.entity_view(draft)
@@ -4794,6 +4830,11 @@ def setup_dry_run(body, token):
 
 
 def setup_state():
+    if not SETUP_MODE:
+        out = {k: v for k, v in (_setup_json(DRAFT_FILE) or current_as_draft()).items() if k not in ("saved_by",)}
+        index = setup_api.versions_index(VERSIONS_DIR)
+        return {**out, "mode": "edit", "edited": bool(_setup_json(DRAFT_FILE)), "discover": _setup_json("discover.json"),
+                "version": index[-1]["version"] if index else 1, "done": True}
     d = _setup_json("draft.json")
     if not d:
         return {"step": 0, "client": {}, "entity_map": {}, "consent": {}, "policy": {}, "retention": {}, "log_mapping": {}, "done": False}
@@ -4829,6 +4870,14 @@ def setup_check(draft):
 
 
 def setup_save_draft(body, user):
+    if not SETUP_MODE:
+        draft = edit_draft(body)
+        problems = edit_problems(draft)
+        with _setup_lock:
+            write_tracked(SETUP_DIR / DRAFT_FILE, json.dumps({**draft, "saved_at": now_iso(), "saved_by": user}, indent=1))
+        audit(user, "setup.edit_draft", f"step {draft['step']}")
+        return {"saved": True, "baseline": {"ok": True, "issues": []}, "problems": problems,
+                "checked_against_scan": bool(_setup_json("discover.json"))}
     draft = setup_api.normalise_draft(body)
     problems, issues, _, source = setup_check(draft)
     with _setup_lock:
@@ -4875,13 +4924,76 @@ def setup_activate(user, body=None):
           + ("; full-access database key accepted by the admin" if (body or {}).get("acknowledged_full_access") else ""))
     rel = os.path.relpath(target, ROOT.parent)
     if settings:                                   # start again as the new client (same process id, fresh state)
-        threading.Timer(1.5, lambda: os.execv(sys.executable, [sys.executable] + sys.argv)).start()
+        _restart_soon()
         return {"activated": True, "client_dir": rel.replace(os.sep, "/"), "version": 1, "restarting": True,
                 "next": "The connection was saved in this copy's .env; the service is restarting as the new client."}
     return {"activated": True, "client_dir": rel.replace(os.sep, "/"), "version": 1,
             "env_lines": setup_api.env_lines(draft, target, ROOT.parent),
             "next": "Add these lines to the new client's dashboard/.env (with its read-only database settings), then start "
                     "its copy of NigraniAI: version 1 of each rule set is created from the client folder on first start."}
+
+
+def _restart_soon():
+    threading.Timer(1.5, lambda: os.execv(sys.executable, [sys.executable] + sys.argv)).start()
+
+
+def _keep_first_version(current, user):
+    """Before the first change, the folder as it was becomes version 1."""
+    if not setup_api.versions_index(VERSIONS_DIR):
+        VERSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        setup_api.save_version(VERSIONS_DIR, current, {"by": user, "note": "The setup before the first edit"})
+
+
+def setup_apply(user, body):
+    """Edit setup: the saved edit draft becomes the client folder, as a new version; the service restarts."""
+    with _setup_lock:
+        d = _setup_json(DRAFT_FILE)
+        if not d:
+            raise setup_api.SetupError("save the changes first (PUT /api/setup/draft)")
+        draft = edit_draft(d)
+        problems = edit_problems(draft)
+        if problems:
+            raise setup_api.SetupError("not applied: " + "; ".join(problems[:8]))
+        current = setup_api.folder_files(CLIENT_CFG["dir"])
+        new = setup_api.edited_files(current, draft, baseline_of("breach"))
+        if new == current:
+            raise setup_api.SetupError("nothing changed")
+        policy, dm = read_doc("policy"), read_datamap()["config"]
+        before = set(setup_api.rules_to_review(ENTITY_MAP, policy, dm))     # gaps that were there already aren't news
+        review = [x for x in setup_api.rules_to_review(setup_api.entity_view(draft), policy, dm) if x not in before]
+        _keep_first_version(current, user)
+        setup_api.write_folder(CLIENT_CFG["dir"], new, client_config.templates_dir(CLIENT_CFG))
+        note = str((body or {}).get("note") or "").strip()[:200] or "Edit setup"
+        entry = setup_api.save_version(VERSIONS_DIR, new, {"by": user, "note": note})
+        (SETUP_DIR / DRAFT_FILE).unlink(missing_ok=True)
+    audit(user, "setup.apply", f"version {entry['version']}: {len(entry['changes'])} changes; restarting")
+    _restart_soon()
+    return {"applied": True, "version": entry["version"], "changes": entry["changes"], "review": review, "restarting": True}
+
+
+def setup_versions():
+    index = setup_api.versions_index(VERSIONS_DIR)
+    return {"current": index[-1]["version"] if index else 1, "versions": list(reversed(index))}
+
+
+def setup_rollback(user, body):
+    """Copy an earlier version back into the client folder, recorded as a new version; the service restarts."""
+    try:
+        n = int((body or {}).get("version"))
+    except (TypeError, ValueError):
+        raise setup_api.SetupError("say which version to go back to")
+    with _setup_lock:
+        index = setup_api.versions_index(VERSIONS_DIR)
+        if not any(v["version"] == n for v in index):
+            raise setup_api.SetupError(f"there is no version {n}")
+        if n == index[-1]["version"]:
+            raise setup_api.SetupError(f"version {n} is the current one")
+        files = setup_api.folder_files(VERSIONS_DIR / str(n))
+        setup_api.write_folder(CLIENT_CFG["dir"], files, client_config.templates_dir(CLIENT_CFG))
+        entry = setup_api.save_version(VERSIONS_DIR, files, {"by": user, "note": f"Rolled back to version {n}", "restored": n})
+    audit(user, "setup.rollback", f"to version {n}, now version {entry['version']}; restarting")
+    _restart_soon()
+    return {"rolled_back": True, "version": entry["version"], "changes": entry["changes"], "restarting": True}
 
 
 def log_status(token):
@@ -4964,6 +5076,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, setup_save_draft(self.body(), user))
             if method == "POST" and p == "/api/setup/activate":
                 return self.send(200, setup_activate(user, self.body()))
+            if method == "POST" and p == "/api/setup/apply":
+                return self.send(200, setup_apply(user, self.body()))
+            if method == "POST" and p == "/api/setup/rollback":
+                return self.send(200, setup_rollback(user, self.body()))
+            if method == "GET" and p == "/api/setup/versions":
+                return self.send(200, setup_versions())
             return self.send(404, {"error": "no such setup route"})
         except (setup_api.SetupError, client_config.ConfigError, json.JSONDecodeError) as e:
             return self.send(400, {"error": str(e)})
@@ -4984,8 +5102,11 @@ class Handler(BaseHTTPRequestHandler):
         if SETUP_MODE and not SETUP_MODE_ROUTE.fullmatch(path):
             self.send(409, {"error": "Finish the Setup wizard first: no client is set up yet.", "setup_required": True})
             return None
-        if not SETUP_MODE and path.startswith("/api/setup/"):     # the wizard is for first run only: never re-set up a live client
-            self.send(409, {"error": "This system is already set up. To change the client, edit its folder under clients/."})
+        if not SETUP_MODE and path == "/api/setup/activate":     # a live client is changed through Edit setup (apply)
+            self.send(409, {"error": "This system is already set up. Change it through Edit setup."})
+            return None
+        if SETUP_MODE and path in ("/api/setup/apply", "/api/setup/rollback", "/api/setup/versions"):
+            self.send(409, {"error": "Nothing is set up yet: finish the Setup wizard first."})
             return None
         need = required_action(self.command, path)
         if time.time() - _tick_at[0] > 30 and not SETUP_MODE:     # close finished billing cycles, apply overdue limits

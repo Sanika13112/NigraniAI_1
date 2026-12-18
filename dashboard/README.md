@@ -981,6 +981,9 @@ refused to everyone else, whatever their policies say.
 | `POST /api/setup/dry-run` | the connection again → every page's reads run once on the real data with the saved draft (counts only), and the page plan activation would give |
 | `POST /api/setup/activate` | only when there are no problems: writes `clients/<id>/` (the three client files and the four starting rule sets) and returns the `.env` lines to add |
 | `GET /api/setup/log-status` | `{source, last_line_at, lines_24h}` |
+| `POST /api/setup/apply` | **Edit setup** (a copy that is set up): the saved edit becomes the client folder as a new version, then the service restarts; returns what changed and which rule pages to review |
+| `GET /api/setup/versions` | **Edit setup:** every version of the client folder (kept in `data/setup/versions/`), with what changed |
+| `POST /api/setup/rollback` | **Edit setup:** `{version}` → that version back, recorded as a new version; the service restarts |
 
 **Secrets are never stored.** The connection URL or key is sent with `test-db`, `discover` and `dry-run` only. It is
 removed from the draft, and error messages hide it. Activation prints `.env` lines with placeholders for the

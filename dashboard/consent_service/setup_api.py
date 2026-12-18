@@ -430,6 +430,14 @@ def check_draft(draft: dict, templates: list[dict], discovered: dict | None) -> 
     return list(dict.fromkeys(problems))
 
 
+def consent_columns(consent: dict) -> list:
+    """The columns a consent mapping names; a value may be one column or a list of them."""
+    out = []
+    for v in (consent or {}).values():
+        out += [c for c in (v if isinstance(v, list) else [v]) if isinstance(c, str) and c]
+    return list(dict.fromkeys(out))
+
+
 def entity_refs(view: dict, consent: dict) -> list:
     """Every (table, column) a checked entity map (entity_view) reads, in order."""
     refs = []
@@ -441,7 +449,7 @@ def entity_refs(view: dict, consent: dict) -> list:
             refs += [(p["table"], al["column"]), (al["table"], al["id"]), (al["table"], al.get("created_at"))]
         refs += [(p["table"], (p.get("erasure") or {}).get(k)) for k in ("requested_at", "erased_at", "marketing_column")]
     first = view["people"][0]["table"]
-    refs += [(first, v) for v in consent.values() if isinstance(v, str)]
+    refs += [(first, c) for c in consent_columns(consent)]
     for key, extra in (("links", ()), ("session_tables", ("revoked", "expires_at", "created_at")), ("activity", ("time",))):
         for x in view.get(key) or []:
             for h in x["path"]:
@@ -507,7 +515,7 @@ def dry_run_checks(db, view: dict, consent: dict, labels: dict, retention: dict)
             n = db.count(p["table"])
             cols = list(dict.fromkeys([p["key"]] + [v for v in p["columns"].values() if v]
                                       + ([p["auth_link"]["column"]] if p.get("auth_link") else [])
-                                      + [v for v in consent.values() if isinstance(v, str)]))
+                                      + consent_columns(consent)))
             rows = db.select(p["table"], cols, limit=DRY_SAMPLE)
             samples[p["id"]] = rows
             if n and not rows:
@@ -531,9 +539,10 @@ def dry_run_checks(db, view: dict, consent: dict, labels: dict, retention: dict)
     if consent and view["people"]:
         p = view["people"][0]
         rows = samples.get(p["id"]) or []
-        col = consent.get("notice_version") or consent.get("consented_at")
-        check("consent", "consent", lambda: (True, f"{sum(1 for r in rows if r.get(col) not in (None, ''))} of the "
-                                                   f"{len(rows)} sampled have {col} filled in"))
+        cols = consent_columns({k: consent.get(k) for k in ("notice_version", "consented_at")})
+        filled = lambda r: any(r.get(c) not in (None, "") for c in cols)
+        check("consent", "consent", lambda: (True, f"{sum(1 for r in rows if filled(r))} of the {len(rows)} sampled "
+                                                   f"have their consent recorded ({', '.join(cols)})"))
     rules = (retention or {}).get("rules") or []
     er = next((r for r in rules if r.get("type") == "erasure"), None)
     ina = next((r for r in rules if r.get("type") == "inactivity"), None)
@@ -735,6 +744,168 @@ def env_lines(draft: dict, target: Path, dashboard: Path) -> list[str]:
     lines += [f"{pre}SUPABASE_URL=<the project URL>", f"{pre}SUPABASE_SERVICE_KEY=<the read-only key>"] if kind == "supabase" \
         else [f"{pre}DB_URL=<the read-only connection URL you tested>"]
     return lines
+
+
+# ---------------------------------------------------------------- Edit setup: versions of the client folder
+# After activation the root user changes the setup through Edit setup. Every change is kept as a numbered
+# version: a full copy of the client folder's JSON files in <data>/setup/versions/<n>/, with an index saying
+# when, by whom and what changed. Rolling back copies an old version back and records it as a new version.
+FOLDER_FILES = re.compile(r"^(client|entity-map|log-mapping|default_(policy|retention|breach|datamap))\.json$")
+
+
+def folder_files(d: Path) -> dict:
+    """{file name: parsed JSON} for the client folder's files."""
+    return {f.name: json.loads(f.read_text(encoding="utf-8")) for f in sorted(Path(d).iterdir())
+            if f.is_file() and FOLDER_FILES.match(f.name)}
+
+
+def json_changes(a, b, path: str = "", out: list | None = None, limit: int = 40) -> list[str]:
+    """What changed from a to b, as readable lines ("entity-map.json people[1]: added")."""
+    out = [] if out is None else out
+    if len(out) >= limit or a == b:
+        return out
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in list(a) + [k for k in b if k not in a]:
+            p = f"{path}.{k}" if path and not path.endswith(".json") else f"{path} {k}" if path else k
+            if k not in b:
+                out.append(f"{p}: removed")
+            elif k not in a:
+                out.append(f"{p}: added")
+            else:
+                json_changes(a[k], b[k], p, out, limit)
+    elif isinstance(a, list) and isinstance(b, list) and (a or b) and _item_key(a, b):
+        k = _item_key(a, b)
+        old, new = {x[k]: x for x in a}, {x[k]: x for x in b}
+        for name in list(old) + [n for n in new if n not in old]:
+            p = f"{path}[{name}]"
+            if name not in new:
+                out.append(f"{p}: removed")
+            elif name not in old:
+                out.append(f"{p}: added")
+            else:
+                json_changes(old[name], new[name], p, out, limit)
+    elif isinstance(a, list) and isinstance(b, list):
+        for i in range(max(len(a), len(b))):
+            p = f"{path}[{i}]"
+            if i >= len(b):
+                out.append(f"{p}: removed")
+            elif i >= len(a):
+                out.append(f"{p}: added")
+            else:
+                json_changes(a[i], b[i], p, out, limit)
+    else:
+        show = lambda v: json.dumps(v)[:60]
+        out.append(f"{path}: {show(a)} -> {show(b)}")
+    return out[:limit]
+
+
+def _item_key(a: list, b: list) -> str | None:
+    """The field that names each item of two versions of a list (id, label or table), when it is set and
+    different on every item of each."""
+    for k in ("id", "label", "table"):
+        sides = [[x.get(k) if isinstance(x, dict) else None for x in side] for side in (a, b)]
+        if all(all(isinstance(v, str) and v for v in vs) and len(set(vs)) == len(vs) for vs in sides):
+            return k
+    return None
+
+
+def versions_index(root: Path) -> list:
+    f = Path(root) / "index.json"
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+
+
+def save_version(root: Path, files: dict, meta: dict) -> dict:
+    """Keep `files` as the next version under root; returns its index entry."""
+    root = Path(root)
+    index = versions_index(root)
+    n = (index[-1]["version"] + 1) if index else 1
+    d = root / str(n)
+    d.mkdir(parents=True, exist_ok=False)
+    for name, doc in files.items():
+        (d / name).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    prev = folder_files(root / str(index[-1]["version"])) if index else None
+    entry = {"version": n, "at": now_iso(), **meta,
+             "changes": [] if prev is None else
+             [f"{k}: removed" for k in prev if k not in files] + [f"{k}: added" for k in files if k not in prev]
+             + [line for k in files if k in prev for line in json_changes(prev[k], files[k], k)]}
+    tmp = root / "index.json.tmp"
+    tmp.write_text(json.dumps(index + [entry], indent=1), encoding="utf-8")
+    tmp.replace(root / "index.json")
+    return entry
+
+
+def write_folder(d: Path, files: dict, templates_root: Path) -> None:
+    """Make the client folder hold exactly `files` (its other files are left alone). The new set must load as a
+    client, with starting rules (its own or its template's), first; each file is replaced in one step."""
+    import tempfile
+    d = Path(d)
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp) / d.name
+        t.mkdir()
+        for name, doc in files.items():
+            (t / name).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        cfg = client_config.load_client(t)                # refuses a folder the service couldn't start with
+        tdir = Path(templates_root) / cfg["client"]["template"]
+        lacking = [k for k in ("policy", "retention", "breach", "datamap")
+                   if not (t / f"default_{k}.json").is_file() and not (tdir / f"default_{k}.json").is_file()]
+        if lacking:
+            raise SetupError(f"the client would have no starting {', '.join(lacking)} rules")
+    for name, doc in files.items():
+        tmp = d / f".{name}.tmp"
+        tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(d / name)
+    for f in d.iterdir():
+        if f.is_file() and FOLDER_FILES.match(f.name) and f.name not in files:
+            f.unlink()
+
+
+def edited_files(current: dict, draft: dict, floor_breach: dict) -> dict:
+    """The client folder after an edit: client.json, entity-map.json and log-mapping.json from the draft (the
+    client id, template and database settings can't change), and the client's own locked breach floor with the
+    event names the draft gives (the start-up baseline check then puts them into the live breach rules)."""
+    cur = current["client.json"]
+    client = {**{k: v for k, v in draft["client"].items() if k not in ("client_id", "template", "database")},
+              "client_id": cur["client_id"], "template": cur["template"], "database": cur["database"]}
+    out = dict(current)
+    out["client.json"] = {"config_version": cur.get("config_version", 1), **client}
+    out["client.json"]["industry"] = out["client.json"].get("industry") or cur.get("industry", "")
+    em = draft["entity_map"]
+    out["entity-map.json"] = {**em, "config_version": 2 if is_v2(em) else 1}
+    out["log-mapping.json"] = {"config_version": 1, **{k: v for k, v in draft["log_mapping"].items() if k != "config_version"}}
+    names = {k: v for k, v in (draft.get("events") or {}).items() if v}
+    if names:
+        breach = name_events(copy.deepcopy(current.get("default_breach.json") or floor_breach), names, keep_unnamed=True)
+        if breach != (current.get("default_breach.json") or floor_breach):
+            out["default_breach.json"] = breach
+    return out
+
+
+def current_events(breach: dict) -> dict:
+    """{event id: the name its detector matches now} from breach rules."""
+    out = {}
+    for d in breach.get("detectors") or []:
+        if d.get("event"):
+            out[d["event"]] = next((m.get("value") or "" for m in d.get("match") or []
+                                    if m.get("field") == "event" and m.get("op") == "eq"), "")
+    return out
+
+
+def rules_to_review(view: dict, policy: dict, datamap: dict) -> list[str]:
+    """Where the live rule sets still describe the setup before the edit. They are never rewritten by Edit
+    setup (admins may have changed them); the root user reviews them on their pages."""
+    out = []
+    p = view["people"][0]
+    pp = policy.get("principal") or {}
+    if (pp.get("table"), pp.get("id_column")) != (p["table"], p["key"]):
+        out.append(f"Consent & Purpose: the policy still reads {pp.get('table')}.{pp.get('id_column')}; "
+                   f"the main kind of person is now {p['table']}.{p['key']}")
+    tables = {x["table"] for x in view["people"]} | {ln["path"][0]["table"] for ln in view["links"]}
+    for a in policy.get("activities") or []:
+        if a.get("table") not in tables:
+            out.append(f"Consent & Purpose: activity {a.get('name') or a.get('id')!r} reads {a.get('table')}, "
+                       "which the setup no longer links to anyone")
+    out += [f"Data map: no purpose recorded yet for {t}" for t in sorted(tables - set(datamap.get("tables") or {}))]
+    return out
 
 
 # ---------------------------------------------------------------- demo copies: activation writes the .env
