@@ -145,6 +145,45 @@ class Drafting(unittest.TestCase):
             self.assertFalse(any("SECRET" in x for x in lines))
 
 
+class EventNames(unittest.TestCase):
+    """Detectors D5 and D7 watch the client's own events; the draft names them in the client's logs."""
+
+    def setUp(self):
+        self.discovered = sa.describe_schema(SCHEMA, FKS)
+
+    def d5(self, sets):
+        d = next(x for x in sets["breach"]["detectors"] if x["id"] == "D5")
+        return next(m for m in d["match"] if m["field"] == "event")["value"]
+
+    def test_template_events(self):
+        self.assertEqual(set(CORE["breach"]["events"]), {"list_viewed", "retention_job_failed"})
+        self.assertEqual({d["id"]: d["event"] for d in CORE["breach"]["detectors"] if d.get("event")},
+                         {"D5": "list_viewed", "D7": "retention_job_failed"})
+
+    def test_named_event_goes_into_the_detector(self):
+        draft = sa.normalise_draft({**copy.deepcopy(WIZARD_DRAFT), "events": {"list_viewed": " PATIENT_LIST_OPENED "}})
+        self.assertEqual(draft["events"], {"list_viewed": "PATIENT_LIST_OPENED"})
+        sets = sa.build_rule_sets(draft, HEALTHCARE, self.discovered, CORE)
+        self.assertEqual(self.d5(sets), "PATIENT_LIST_OPENED")
+        d7 = next(x for x in sets["breach"]["detectors"] if x["id"] == "D7")
+        self.assertEqual(d7["match"][0]["value"], "", "not named: waits for a name instead of matching the shop's event")
+        self.assertEqual(CORE["breach"]["detectors"][4]["match"][0]["value"], "CUSTOMER_LIST_VIEWED", "the template is not changed")
+
+    def test_reference_keeps_its_own_names_unless_renamed(self):
+        ref = sa.load_reference(TEMPLATES / "ecommerce")
+        b = copy.deepcopy(ref["docs"]["breach"])
+        sa.name_events(b, {}, keep_unnamed=True)
+        self.assertEqual(b, ref["docs"]["breach"])
+        sa.name_events(b, {"retention_job_failed": "sweep_failed"}, keep_unnamed=True)
+        self.assertEqual(next(x for x in b["detectors"] if x["id"] == "D7")["match"][0]["value"], "sweep_failed")
+
+    def test_event_problems(self):
+        known = CORE["breach"]["events"]
+        self.assertEqual(sa.event_problems({"list_viewed": "LIST_VIEWED", "retention_job_failed": ""}, known), [])
+        self.assertIn("not an event", sa.event_problems({"login": "x"}, known)[0])
+        self.assertIn("may only hold", sa.event_problems({"list_viewed": "a;drop"}, known)[0])
+
+
 class ReferenceSetup(unittest.TestCase):
     """The e-commerce template's reference setup (the ShopSmart demo shop)."""
 

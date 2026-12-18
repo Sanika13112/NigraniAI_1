@@ -93,6 +93,15 @@ DATA = {
 }
 
 
+class ErasureTables(unittest.TestCase):
+    def test_from_the_entity_map(self):
+        self.assertEqual(shop_db.erasure_tables(SHOP), ["customers", "addresses", "tokens"], "kept links are left out")
+
+    def test_shopsmart_unchanged(self):
+        em = cc.load_client(DASHBOARD.parent / "clients" / "shopsmart")["entity_map"]
+        self.assertEqual(shop_db.erasure_tables(em), ["customers", "customer_addresses", "customer_wishlist", "auth_refresh_tokens"])
+
+
 class Paths(unittest.TestCase):
     def setUp(self):
         self.db = FakeDB(DATA)

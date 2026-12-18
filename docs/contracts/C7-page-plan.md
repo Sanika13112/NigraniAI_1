@@ -78,6 +78,21 @@ Page ids are the dashboard's views: `dashboard`, `telemetry`, `consent`, `datama
 One entry each for `D1`–`D7` and `ML` (the anomaly model). `on: true` has an empty `missing`. `on: false`
 lists what is missing, in the same shape as a page's `missing[]`.
 
+**Detectors that watch the client's own events.** D5 ("a staff member opened the full list of people at once")
+and D7 ("an erasure or retention job failed") look for an event that every client names differently in its
+logs. In the breach rules such a detector carries `"event": "<event id>"`, and its one `event equals`
+condition holds the client's name for it (ShopSmart: `CUSTOMER_LIST_VIEWED`). The events are described in the
+breach rules' top-level `events` map, `{"list_viewed": {"text": "...", "example": "CUSTOMER_LIST_VIEWED"}}`.
+
+- **Named in setup.** The wizard reads `GET /api/setup/events` (each event's text, an example name, the
+  detectors that need it, and the name in the draft so far) and saves the names in the draft as
+  `"events": {"list_viewed": "PATIENT_LIST_OPENED"}`. Names may hold letters, digits, spaces and `: . + - _`,
+  at most 64 characters.
+- **Not named.** The condition is left empty. The detector isn't run, and the plan shows it off with
+  `{"need": "event_mapping", "text": "Needs the name your logs use for: <event text>", "fix_step": "pages"}`.
+- **Locked after activation.** The DPDP baseline fixes every detector's conditions, so a name is changed
+  through Edit setup, not in the Breach page's detector editor.
+
 ## What Member 4 builds against it
 
 - **Nav:** a small marker on `limited` and `unavailable` pages.

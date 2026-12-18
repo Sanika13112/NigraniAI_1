@@ -299,6 +299,7 @@ def starting_rules(draft: dict, template: dict, tdir: Path, discovered: dict | N
                 for k in ("name", "organisation"):
                     if isinstance(doc.get(k), str):
                         doc[k] = doc[k].replace(old, new)
+        name_events(docs.get("breach") or {}, draft.get("events"), keep_unnamed=True)
         return docs, "reference"
     return build_rule_sets(draft, template, discovered, core), "template"
 
@@ -349,8 +350,10 @@ def normalise_draft(body: dict) -> dict:
     lm = copy.deepcopy(body.get("log_mapping") or {})
     lm.pop("source", None)
     extra = {k: v for k, v in lm.items() if k in ("_about", "value_map", "timezone")}   # understood by the log service
+    events = body.get("events") if isinstance(body.get("events"), dict) else {}
     return {"step": body.get("step") if isinstance(body.get("step"), int) else 0,
-            "client": client, "entity_map": em, "consent": {**consent, **(body.get("consent") or {})},
+            "client": client, "entity_map": em,
+            "events": {str(k): str(v or "").strip() for k, v in events.items()}, "consent": {**consent, **(body.get("consent") or {})},
             "policy": body.get("policy") or {}, "retention": body.get("retention") or {},
             "log_mapping": {**({"_about": extra.pop("_about")} if "_about" in extra else {}),
                             "fields": lm.get("fields") or {}, "defaults": lm.get("defaults") or {},
@@ -402,6 +405,34 @@ def check_draft(draft: dict, templates: list[dict], discovered: dict | None) -> 
 
 
 # ---------------------------------------------------------------- building the starting rule sets
+EVENT_NAME = re.compile(r"^[A-Za-z0-9:.+\-_ ]{1,64}$")     # the server's SAFE_VAL: what a detector condition accepts
+
+
+def event_problems(events: dict, known: dict) -> list[str]:
+    """The draft's event names ({event id: the name in the client's logs}) against the events the detectors
+    watch ({event id: {"text": ...}}). An empty name is allowed: that detector stays off until it is named."""
+    out = []
+    for k, v in (events or {}).items():
+        if k not in known:
+            out.append(f"events: {k!r} is not an event any detector watches ({', '.join(known) or 'none'})")
+        elif v and not EVENT_NAME.match(v):
+            out.append(f"events: the name for {k!r} may only hold letters, digits, spaces and : . + - _ (at most 64)")
+    return out
+
+
+def name_events(breach: dict, events: dict, keep_unnamed: bool) -> dict:
+    """Put the client's event names into the detectors that watch them. An event the draft doesn't name is
+    left empty (the detector waits for a name), except with keep_unnamed (the reference setup's own names)."""
+    for d in breach.get("detectors") or []:
+        if not d.get("event"):
+            continue
+        name = (events or {}).get(d["event"]) or ""
+        for m in d.get("match") or []:
+            if m.get("field") == "event" and m.get("op") == "eq" and (name or not keep_unnamed):
+                m["value"] = name
+    return breach
+
+
 def _tables_matching(pattern, discovered):
     rx = re.compile(pattern, re.I)
     return [t["name"] for t in (discovered or {}).get("tables", []) if rx.search(t["name"])]
@@ -503,6 +534,7 @@ def build_rule_sets(draft: dict, template: dict, discovered: dict | None, core: 
     breach = copy.deepcopy(core["breach"])
     breach.update(name=f"{c['name']} breach response", organisation=c["name"],
                   contact={"name": "", "role": "Data Protection Officer", "email": "", "phone": ""})
+    name_events(breach, draft.get("events"), keep_unnamed=False)
     datamap = {"_about": core["datamap"].get("_about", ""), "services": {}, "processors": [], "ignore_tables": [],
                "tables": {t: {"purposes": [purpose_for(t)]} for t in [ln["table"] for ln in em.get("linked") or []] + [p["table"]]}}
     return {"policy": policy, "retention": retention, "breach": breach, "datamap": datamap}

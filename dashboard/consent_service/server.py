@@ -310,6 +310,8 @@ def capability_facts(token):
     p = shop_db.first_person(ENTITY_MAP)
     e = (p or {}).get("erasure") or {}
     fm = read_doc("policy").get("field_map") or {}
+    breach = read_doc("breach")
+    events = breach.get("events") or {}
     return {
         "database": database,
         "app_logs": app,
@@ -320,7 +322,8 @@ def capability_facts(token):
         "erasure_columns": bool(e.get("requested_at") or e.get("erased_at")),
         "activity_signals": bool(p and shop_db.links_of(ENTITY_MAP, p, "activity")),
         "retention_rules": bool(read_doc("retention").get("rules")),
-        "detectors": [{"id": d["id"], "source": d.get("source")} for d in read_doc("breach").get("detectors") or []],
+        "detectors": [{"id": d["id"], "source": d.get("source"), **({"event": events.get(d["event"], {}).get("text") or d["event"]} if unmapped(d) else {})}
+                      for d in breach.get("detectors") or []],
     }
 
 
@@ -454,16 +457,33 @@ CATEGORIES = {"confidentiality", "integrity", "availability"}
 SEVERITIES = ["low", "medium", "high", "critical"]
 
 
-def validate_detector(d):
+EVENT_KEY = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+
+def unmapped(d):
+    """A detector that watches one of the client's own events (d["event"], e.g. "list_viewed") and doesn't yet
+    know the name the client's logs use for it: its event condition is still empty. It isn't run."""
+    return bool(d.get("event")) and any(m.get("field") == "event" and not str(m.get("value") or "").strip()
+                                        for m in d.get("match") or [])
+
+
+def validate_detector(d, events=None):
     did = d.get("id") or "?"
     fields = DETECTOR_FIELDS.get(d.get("source"))
     if not fields:
         raise ValueError(f"detector {did}: unknown log source {d.get('source')}")
     if d.get("category") not in CATEGORIES or d.get("severity") not in SEVERITIES:
         raise ValueError(f"detector {did}: invalid category or severity")
+    if d.get("event") is not None:
+        if not isinstance(d["event"], str) or not EVENT_KEY.match(d["event"]) or (events is not None and d["event"] not in events):
+            raise ValueError(f"detector {did}: unknown event {d.get('event')!r}")
+        if sum(1 for m in d.get("match") or [] if m.get("field") == "event" and m.get("op") == "eq") != 1:
+            raise ValueError(f"detector {did}: a detector for an event needs exactly one 'event equals' condition")
     for m in d.get("match") or []:
         if m.get("field") not in fields or m.get("op") not in DETECTOR_OPS:
             raise ValueError(f"detector {did}: invalid condition on {m.get('field')}")
+        if d.get("event") and m.get("field") == "event" and not str(m.get("value") or "").strip():
+            continue                                   # the client's name for this event isn't known yet
         if not SAFE_VAL.match(str(m.get("value", ""))) and not (m.get("op") == "in" and re.fullmatch(r"[A-Za-z0-9:.+\-_ ,]{1,200}", str(m.get("value", "")))):
             raise ValueError(f"detector {did}: invalid value {m.get('value')!r}")
         if m["op"] == "has" and fields[m["field"]] != "array":
@@ -488,8 +508,13 @@ def validate_breach(doc):
     ids = [d.get("id") for d in dets]
     if len(ids) != len(set(ids)) or not all(ids):
         raise ValueError("every detector needs a unique id")
+    events = doc.get("events")
+    if events is not None:
+        if not isinstance(events, dict) or not all(EVENT_KEY.match(str(k)) and isinstance(v, dict) and 0 < len(str(v.get("text") or "").strip()) <= 120
+                                                   for k, v in events.items()):
+            raise ValueError("'events' must map event ids to {\"text\": what happened, at most 120 characters}")
     for d in dets:
-        validate_detector(d)
+        validate_detector(d, events)
     clocks = doc.get("clocks") or {}
     for k in ("cert_in_hours", "board_initial_hours", "principals_hours", "board_report_hours", "warn_hours"):
         if not isinstance(clocks.get(k), (int, float)) or not 0 < clocks[k] <= 720:
@@ -695,7 +720,7 @@ def run_detectors(doc, detectors, token):
             return {"error": f"NigraniAI answered {e.code}", "signals": []}
         except Exception as e:
             return {"error": f"{type(e).__name__}: {e}", "signals": []}
-    active = [d for d in detectors if d.get("enabled")]
+    active = [d for d in detectors if d.get("enabled") and not unmapped(d)]
     with ThreadPoolExecutor(max_workers=6) as pool:
         return since, dict(zip([d["id"] for d in active], pool.map(one, active)))
 
@@ -3134,8 +3159,6 @@ KIND_CATEGORY = {"credentials": "credentials", "financial / ID": "financial", "c
                  "name": "identity", "birth / age": "identity", "network": "device", "free text": "customer content",
                  "person link": "identifier"}
 LOG_CATEGORY = {"personal_data": "personal", "financial": "financial", "credentials": "credentials", "communication": "communication"}
-ERASURE_STEP_TABLES = {"anonymise_profile": "customers", "replace_email": "customers", "remove_phone": "customers", "marketing_off": "customers",
-                       "delete_addresses": "customer_addresses", "delete_wishlist": "customer_wishlist", "revoke_sessions": "auth_refresh_tokens"}
 GAP_WEIGHT = {"critical": 15, "high": 8, "medium": 3, "low": 1, "info": 0}
 MASKER_TIMESTAMP_FP = re.compile(r"time ?stamp\W{0,3}\[CARD\]", re.I)
 SOFT_CATEGORIES = {"identifier", "device", "customer content", "linked to a person"}   # not checked against the notice
@@ -3263,7 +3286,7 @@ def _dm_context(token):
         k = r.get("keep") or {}
         label = {"age": f"{r.get('action') or 'review'} after {k.get('n')} {k.get('unit')}", "legal_minimum": f"keep at least {k.get('n')} {k.get('unit')} (legal)",
                  "erasure": f"erase {k.get('n')} {k.get('unit')} after a request", "inactivity": f"review after {k.get('n')} {k.get('unit')} inactive"}.get(r.get("type"), r.get("type"))
-        targets = [r["table"]] if r.get("table") else [ERASURE_STEP_TABLES[s] for s in r.get("steps", []) if s in ERASURE_STEP_TABLES] if r.get("type") == "erasure" else \
+        targets = [r["table"]] if r.get("table") else shop_db.erasure_tables(ENTITY_MAP) if r.get("type") == "erasure" else \
                   [(policy.get("principal") or {}).get("table")] if r.get("type") == "inactivity" else []
         for t in dict.fromkeys(x for x in targets if x):
             retention_by.setdefault(t, []).append({"id": r.get("id"), "name": r.get("name"), "type": r.get("type"), "rule": label})
@@ -4651,7 +4674,7 @@ ROUTE_ACTIONS = [
     ("POST", r"/api/breach/signals/\w+/\w+", "breach:TriageSignal"),
     ("POST", r"/api/incidents", "breach:CreateIncident"),
     ("PUT", r"/api/incidents/BR-[\w-]+", "breach:UpdateIncident"),
-    ("GET", r"/api/setup/(state|templates|log-status)", "setup:Read"),
+    ("GET", r"/api/setup/(state|templates|log-status|events)", "setup:Read"),
     ("POST", r"/api/setup/(test-db|discover|activate)", "setup:Write"),
     ("PUT", r"/api/setup/draft", "setup:Write"),
 ]
@@ -4696,6 +4719,16 @@ def setup_core():
     return {k: json.loads((d / f"default_{k}.json").read_text(encoding="utf-8")) for k in ("policy", "breach", "datamap")}
 
 
+def setup_events():
+    """The events the detectors watch, for the wizard's "Pages and alerts" step: what each means, which detectors
+    need it, an example name and the name in the draft so far. An event left unnamed keeps its detectors off."""
+    core = setup_core()["breach"]
+    named = (_setup_json("draft.json") or {}).get("events") or {}
+    return {"events": [{"id": k, "text": v.get("text", ""), "example": v.get("example", ""), "name": named.get(k, ""),
+                        "detectors": [d["id"] for d in core.get("detectors") or [] if d.get("event") == k]}
+                       for k, v in (core.get("events") or {}).items()]}
+
+
 def setup_state():
     d = _setup_json("draft.json")
     if not d:
@@ -4717,6 +4750,9 @@ def setup_check(draft):
     if not tpl or problems:
         return problems or ["choose an industry template"], [], None, None
     core = setup_core()
+    problems += setup_api.event_problems(draft.get("events"), core["breach"].get("events") or {})
+    if problems:
+        return problems, [], None, None
     tdir = client_config.templates_dir(CLIENT_CFG) / tpl["id"]
     sets, source = setup_api.starting_rules(draft, tpl, tdir, discovered, core)
     floor = sets if source == "reference" else setup_api.build_rule_sets({**draft, "policy": {}, "retention": {}}, tpl, discovered, core)
@@ -4848,6 +4884,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, setup_state())
             if method == "GET" and p == "/api/setup/templates":
                 return self.send(200, setup_templates())
+            if method == "GET" and p == "/api/setup/events":
+                return self.send(200, setup_events())
             if method == "GET" and p == "/api/setup/log-status":
                 return self.send(200, log_status(self.token()))
             if method == "POST" and p == "/api/setup/test-db":

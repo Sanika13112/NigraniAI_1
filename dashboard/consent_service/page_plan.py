@@ -154,7 +154,8 @@ def build_plan(f: dict, computed_at: str, trigger: str) -> dict:
         db_activity   {"state": ..., "last_ago": ...}    who read or changed which table
         people        the plural word for the main kind of person, or None when no people table is set up
         consent_mapping, erasure_columns, activity_signals, retention_rules     true / false
-        detectors     [{"id": "D1", "source": "activity_logs" | "database_logs"}]
+        detectors     [{"id": "D1", "source": "activity_logs" | "database_logs"}], plus "event": what happened, for a
+                      detector whose event the client hasn't named yet (e.g. "A staff member opened the full list")
     """
     who = f.get("people") or "people"
     src_text = {
@@ -184,7 +185,10 @@ def build_plan(f: dict, computed_at: str, trigger: str) -> dict:
     for d in f.get("detectors") or []:
         need = no_act if d.get("source") == "database_logs" else no_app
         on = up["db_activity"] if d.get("source") == "database_logs" else up["app_logs"]
-        detectors.append({"id": d["id"], "on": on, "missing": [] if on else [need]})
+        missing = [] if on else [need]
+        if d.get("event"):
+            missing.append(_reason("event_mapping", f"Needs the name your logs use for: {d['event']}", "pages"))
+        detectors.append({"id": d["id"], "on": not missing, "missing": missing})
     detectors.append({"id": "ML", "on": up["app_logs"], "missing": [] if up["app_logs"] else [no_app]})
     off_count = sum(1 for d in detectors if not d["on"])
 
@@ -216,7 +220,9 @@ def build_plan(f: dict, computed_at: str, trigger: str) -> dict:
         retention = _page("retention", [], off)
     pages.append(retention)
     pages.append(_page("breach", [] if any_logs else [_reason("app_logs", "Needs at least one log source", "logs")],
-                       [_off("detectors", f"{off_count} of {len(detectors)} checks are off: see the list", "logs")] if off_count else []))
+                       [_off("detectors", f"{off_count} of {len(detectors)} checks are off: see the list",
+                              "logs" if any(m["need"] != "event_mapping" for d in detectors for m in d["missing"]) else "pages")]
+                       if off_count else []))
     pages.append(_page("anomaly", [] if up["app_logs"] else [no_app]))
     pages += [_page(pid) for pid in ("ai", "iam", "usage", "readiness", "evidence", "account")]
     return {"version": VERSION, "computed_at": computed_at, "trigger": trigger, "sources": sources, "pages": pages,
