@@ -257,7 +257,23 @@ def reference_missing(ref: dict, discovered: dict) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def _same_entity_map(a: dict, b: dict) -> bool:
+def _same_entity_map(a: dict, b: dict, singular: str = "") -> bool:
+    if is_v2(a) or is_v2(b):                               # compare the checked version 2 forms
+        def v2(em):
+            try:
+                d = {**em, "config_version": 2 if is_v2(em) else 1}
+                v = client_config._entity_map(client_config._Data("entity-map.json", copy.deepcopy(d)), singular)
+            except client_config.ConfigError:
+                return None
+            for p in v["people"]:
+                if (p.get("erasure") or {}).get("anonymised_name"):
+                    p["erasure"]["anonymised_name"] = p["erasure"]["anonymised_name"].strip().lower()
+                p.pop("label", None)
+            return {"people": v["people"], **{k: sorted(v[k], key=lambda x: json.dumps(x, sort_keys=True))
+                                              for k in ("links", "session_tables", "activity")}}
+        va = v2(a)
+        return va is not None and va == v2(b)
+
     def norm(em):
         em = copy.deepcopy(em or {})
         em.pop("config_version", None)
@@ -288,7 +304,7 @@ def starting_rules(draft: dict, template: dict, tdir: Path, discovered: dict | N
     and the admin kept its answers and the template's purposes and retention; otherwise built from the template."""
     ref = load_reference(tdir) if tdir else None
     if ref and discovered and not reference_missing(ref, discovered) \
-            and _same_entity_map(draft["entity_map"], ref["entity_map"]) \
+            and _same_entity_map(draft["entity_map"], ref["entity_map"], draft["client"]["principal_label"]["singular"]) \
             and all((draft.get("consent") or {}).get(k) == v for k, v in ref["consent"].items()) \
             and _same_rules((draft.get("policy") or {}).get("purposes"), template["purposes"], ("id", "name", "legal_basis", "consent_type")) \
             and _same_rules((draft.get("retention") or {}).get("rules"), template["retention"], ("id", "type", "keep", "action")):
@@ -338,15 +354,19 @@ def normalise_draft(body: dict) -> dict:
         "logs": {"source": (c.get("logs") or {}).get("source") or (body.get("log_mapping") or {}).get("source") or "guardrail_tables"},
     }
     em = copy.deepcopy(body.get("entity_map") or {})
-    er = em.get("erasure") or {}
-    consent = {k: er.pop(k) for k in ("notice_version", "consented_at") if k in er}   # consent facts go to the policy
-    em["erasure"] = {
-        "requested_at": er.get("requested_at") or er.get("deletion_requested_at"),
-        "erased_at": er.get("erased_at"),
-        "anonymised_name": er.get("anonymised_name"),
-        "marketing_column": er.get("marketing_column") or er.get("marketing_opt_in"),
-    }
-    em["erasure"] = {k: v for k, v in em["erasure"].items() if v}
+    consent = {}
+    if is_v2(em):                                          # contract C6: people, links with paths, categories
+        em["config_version"] = 2
+    else:
+        er = em.get("erasure") or {}
+        consent = {k: er.pop(k) for k in ("notice_version", "consented_at") if k in er}   # consent facts go to the policy
+        em["erasure"] = {
+            "requested_at": er.get("requested_at") or er.get("deletion_requested_at"),
+            "erased_at": er.get("erased_at"),
+            "anonymised_name": er.get("anonymised_name"),
+            "marketing_column": er.get("marketing_column") or er.get("marketing_opt_in"),
+        }
+        em["erasure"] = {k: v for k, v in em["erasure"].items() if v}
     lm = copy.deepcopy(body.get("log_mapping") or {})
     lm.pop("source", None)
     extra = {k: v for k, v in lm.items() if k in ("_about", "value_map", "timezone")}   # understood by the log service
@@ -360,9 +380,22 @@ def normalise_draft(body: dict) -> dict:
                             "level_map": lm.get("level_map") or {}, **extra}}
 
 
+def is_v2(em: dict) -> bool:
+    return isinstance(em, dict) and (em.get("config_version") == 2 or "people" in em)
+
+
+def entity_view(draft: dict) -> dict:
+    """The draft's entity map, checked, in version 2 form plus the version 1 keys of its first person
+    (client_config._entity_map). Raises client_config.ConfigError when it isn't valid."""
+    em = draft["entity_map"]
+    data = {**em, "config_version": 2 if is_v2(em) else 1}
+    return client_config._entity_map(client_config._Data("entity-map.json", data), draft["client"]["principal_label"]["singular"])
+
+
 def _files(draft: dict) -> dict:
+    em = draft["entity_map"]
     return {"client.json": {"config_version": 1, **draft["client"]},
-            "entity-map.json": {"config_version": 1, **draft["entity_map"]},
+            "entity-map.json": {**em, "config_version": 2 if is_v2(em) else 1},
             "log-mapping.json": {"config_version": 1, **draft["log_mapping"]}}
 
 
@@ -376,24 +409,17 @@ def check_draft(draft: dict, templates: list[dict], discovered: dict | None) -> 
         d.mkdir()
         for name, doc in _files(draft).items():
             (d / name).write_text(json.dumps(doc), encoding="utf-8")
+        loaded = False
         try:
             client_config.load_client(d)
+            loaded = True
         except client_config.ConfigError as e:
             problems.append(str(e).split(": ", 1)[-1])
     if draft["client"]["template"] and draft["client"]["template"] not in {t["id"] for t in templates}:
         problems.append(f"template {draft['client']['template']!r} does not exist")
-    if discovered:
+    if discovered and loaded:
         cols = {t["name"]: {c["name"] for c in t["columns"]} for t in discovered.get("tables", [])}
-        em = draft["entity_map"]
-        p = em.get("principal") or {}
-        refs = [(p.get("table"), p.get(k)) for k in ("id", "name", "email", "phone", "created_at")]
-        refs += [(p.get("table"), (em.get("erasure") or {}).get(k)) for k in ("requested_at", "erased_at", "marketing_column")]
-        refs += [(p.get("table"), v) for v in (draft.get("consent") or {}).values()]
-        for ln in em.get("linked") or []:
-            refs.append((ln.get("table"), ln.get("via") or ln.get("via_auth")))
-        for s in [em.get("sessions")] + list(em.get("activity_signals") or []):
-            if s:
-                refs += [(s.get("table"), s.get(k)) for k in ("via", "via_auth", "time", "revoked", "expires_at", "created_at")]
+        refs = entity_refs(entity_view(draft), draft.get("consent") or {})
         for table, col in refs:
             if not table or not col:
                 continue
@@ -402,6 +428,134 @@ def check_draft(draft: dict, templates: list[dict], discovered: dict | None) -> 
             elif col not in cols[table]:
                 problems.append(f"column {table}.{col} was not found in the database")
     return list(dict.fromkeys(problems))
+
+
+def entity_refs(view: dict, consent: dict) -> list:
+    """Every (table, column) a checked entity map (entity_view) reads, in order."""
+    refs = []
+    for p in view["people"]:
+        refs.append((p["table"], p["key"]))
+        refs += [(p["table"], v) for v in p["columns"].values() if v]
+        al = p.get("auth_link")
+        if al:
+            refs += [(p["table"], al["column"]), (al["table"], al["id"]), (al["table"], al.get("created_at"))]
+        refs += [(p["table"], (p.get("erasure") or {}).get(k)) for k in ("requested_at", "erased_at", "marketing_column")]
+    first = view["people"][0]["table"]
+    refs += [(first, v) for v in consent.values() if isinstance(v, str)]
+    for key, extra in (("links", ()), ("session_tables", ("revoked", "expires_at", "created_at")), ("activity", ("time",))):
+        for x in view.get(key) or []:
+            for h in x["path"]:
+                refs += [(h["table"], h["column"]), (h["to_table"], h["to_column"])]
+            refs += [(x["path"][0]["table"], x.get(k)) for k in extra]
+    refs += [(c["table"], c["column"]) for c in view.get("personal_data") or []]
+    return list(dict.fromkeys((t, c) for t, c in refs if t and c))
+
+
+# ---------------------------------------------------------------- suggested link paths (wizard step 5)
+def _label(table: str) -> str:
+    return re.sub(r"[_\s]+", " ", table).strip().capitalize()
+
+
+def link_paths(discovered: dict, table: str, key: str = "id", auth_link: dict | None = None,
+               max_hops: int = client_config.MAX_HOPS) -> list[dict]:
+    """Every table that leads to a person (table.key, or its sign-in table through auth_link) through the
+    database's links (declared and inferred foreign keys), each with its shortest path in contract C6 form:
+    hops from the table holding the data to the person. Shorter paths first, then by table name."""
+    fks = sorted(discovered.get("foreign_keys") or [], key=lambda f: (f["table"], f["column"], f["ref_table"]))
+    ends = {(table, key)} | ({(auth_link["table"], auth_link["id"])} if auth_link else set())
+    skip = {table} | ({auth_link["table"]} if auth_link else set())
+    personal = {t["name"]: bool(t.get("personal")) for t in discovered.get("tables") or []}
+    best, level = {}, {}
+    for f in fks:                                          # one hop: a column pointing at the person
+        if (f["ref_table"], f["ref_column"]) in ends and f["table"] not in skip and f["table"] not in level:
+            level[f["table"]] = [{"table": f["table"], "column": f["column"], "to": f"{f['ref_table']}.{f['ref_column']}"}]
+    hops = 1
+    while level and hops <= max_hops:
+        best.update(level)
+        nxt = {}
+        for f in fks:                                      # one more hop: a column pointing at a table already reached
+            if f["ref_table"] in level and f["table"] not in skip and f["table"] not in best and f["table"] not in nxt:
+                nxt[f["table"]] = [{"table": f["table"], "column": f["column"], "to": f"{f['ref_table']}.{f['ref_column']}"}] + level[f["ref_table"]]
+        level, hops = nxt, hops + 1
+    out = [{"table": t, "label": _label(t), "hops": len(p), "personal": personal.get(t, False), "path": p} for t, p in best.items()]
+    return sorted(out, key=lambda x: (x["hops"], x["table"]))
+
+
+# ---------------------------------------------------------------- dry run (wizard step 10)
+DRY_SAMPLE = 20
+
+
+def dry_run_checks(db, view: dict, consent: dict, labels: dict, retention: dict) -> list[dict]:
+    """Every page's reads, run once on the real database before activation: [{"id", "page", "ok", "text"}].
+    `db` is a shop_db.ShopDB (or anything with its methods). Only counts are kept, never values."""
+    import shop_db
+    out = []
+
+    def check(cid, page, fn):
+        try:
+            ok, text = fn()
+        except Exception as e:                             # a read that fails is the finding
+            ok, text = False, f"{type(e).__name__}: {str(e)[:200]}"
+        out.append({"id": cid, "page": page, "ok": ok, "text": text})
+
+    check("database", "all", lambda: (True, f"{len(db.schema())} tables readable"))
+    samples = {}
+    for p in view["people"]:
+        who = ((p.get("label") or {}).get("plural") or p["table"]).lower()
+
+        def people(p=p, who=who):
+            n = db.count(p["table"])
+            cols = list(dict.fromkeys([p["key"]] + [v for v in p["columns"].values() if v]
+                                      + ([p["auth_link"]["column"]] if p.get("auth_link") else [])
+                                      + [v for v in consent.values() if isinstance(v, str)]))
+            rows = db.select(p["table"], cols, limit=DRY_SAMPLE)
+            samples[p["id"]] = rows
+            if n and not rows:
+                return False, (f"{p['table']} has {n} rows but this login sees none: row-level security is hiding "
+                               "them. Use a key or login that can read every row.")
+            return True, f"{n} {who} in {p['table']}"
+        check(f"people:{p['id']}", "consent", people)
+        rows = samples.get(p["id"]) or []
+        for key, page in (("links", "datamap"), ("session_tables", "retention"), ("activity", "retention")):
+            for x in shop_db.links_of(view, p, key):
+                name = x.get("label") or x["path"][0]["table"]
+
+                def linked(x=x, name=name, rows=rows):
+                    cols = [x["time"]] if key == "activity" else []
+                    found = shop_db.rows_by_person(db, p, x["path"], rows, cols)
+                    n = sum(len(v) for v in found.values())
+                    hops = len(x["path"])
+                    return True, (f"{name}: {n} rows for {len(found)} of the {len(rows)} sampled {who}"
+                                  f" ({hops} hop{'s' if hops != 1 else ''})")
+                check(f"{key}:{p['id']}:{_key(name)}", page, linked)
+    if consent and view["people"]:
+        p = view["people"][0]
+        rows = samples.get(p["id"]) or []
+        col = consent.get("notice_version") or consent.get("consented_at")
+        check("consent", "consent", lambda: (True, f"{sum(1 for r in rows if r.get(col) not in (None, ''))} of the "
+                                                   f"{len(rows)} sampled have {col} filled in"))
+    rules = (retention or {}).get("rules") or []
+    er = next((r for r in rules if r.get("type") == "erasure"), None)
+    ina = next((r for r in rules if r.get("type") == "inactivity"), None)
+    if er:
+        def erasure():
+            r = shop_db.erasure_status(db, view, labels, 0, (retention or {}).get("marketing_column") or "")
+            if r.get("unavailable"):
+                return True, "Erasure requests aren't recorded in the database: erasure tracking will be off"
+            return True, f"{len(r['requests'])} erasure requests found"
+        check("erasure", "retention", erasure)
+    if ina:
+        def inactivity():
+            k = ina.get("keep") or {}
+            days = int(k.get("n") or 0) * {"days": 1, "months": 30, "years": 365}.get(k.get("unit"), 1)
+            r = shop_db.inactivity_status(db, view, days, int(ina.get("notice_hours") or 48), limit=1)
+            return True, f"{r['customers']} people checked for inactivity, {r['counts']['overdue']} past the deadline"
+        check("inactivity", "retention", inactivity)
+    return out
+
+
+def _key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(text).lower()).strip("_")
 
 
 # ---------------------------------------------------------------- building the starting rule sets
@@ -446,11 +600,11 @@ def build_rule_sets(draft: dict, template: dict, discovered: dict | None, core: 
     """Version 1 of the policy, retention schedule, breach settings and data map for a new client, from its
     template, the draft and the discovered tables. `core` holds the rule parts every client gets (consent
     rules R1-R8, breach detectors D1-D7, clocks, anomaly), taken from the baseline that ships today."""
-    c, em = draft["client"], draft["entity_map"]
-    p = em["principal"]
+    c, view = draft["client"], entity_view(draft)
+    p, er = view["principal"], view["erasure"]
+    first = view["people"][0]
     who = c["principal_label"]["singular"].lower()
     consent = draft.get("consent") or {}
-    er = em.get("erasure") or {}
 
     # purposes: the draft's edits of the template's (ids made from names when the admin added one)
     purposes = []
@@ -469,7 +623,7 @@ def build_rule_sets(draft: dict, template: dict, discovered: dict | None, core: 
         return pids[0]
 
     activities = []
-    for ln in em.get("linked") or []:
+    for ln in view["linked"]:                            # one-hop links of the first person (as in version 1)
         if not discovered or _has_col(discovered, ln["table"], "created_at"):
             activities.append({"id": re.sub(r"[^a-z0-9]+", "_", ln["label"].lower()).strip("_"), "name": ln["label"],
                                "table": ln["table"], "principal_column": ln.get("via") or ln.get("via_auth"),
@@ -509,8 +663,8 @@ def build_rule_sets(draft: dict, template: dict, discovered: dict | None, core: 
             steps = ([("anonymise_profile")] if p.get("name") and er.get("anonymised_name") else []) + \
                     (["replace_email"] if p.get("email") else []) + (["remove_phone"] if p.get("phone") else []) + \
                     (["marketing_off"] if er.get("marketing_column") else []) + \
-                    [f"delete_{re.sub(r'[^a-z0-9]+', '_', ln['label'].lower()).strip('_')}" for ln in em.get("linked") or [] if ln["on_erasure"] == "delete"] + \
-                    (["revoke_sessions"] if em.get("sessions") else [])
+                    [f"delete_{_key(ln['label'])}" for ln in view["links"] if ln["person"] == first["id"] and ln["on_erasure"] == "delete"] + \
+                    (["revoke_sessions"] if any(x["person"] == first["id"] for x in view["session_tables"]) else [])
             ret_rules.append({**base, "steps": steps})
         elif tr["type"] == "inactivity":
             ret_rules.append({**base, "notice_hours": max(48, int(tr.get("notice_hours") or 48))})
@@ -536,7 +690,7 @@ def build_rule_sets(draft: dict, template: dict, discovered: dict | None, core: 
                   contact={"name": "", "role": "Data Protection Officer", "email": "", "phone": ""})
     name_events(breach, draft.get("events"), keep_unnamed=False)
     datamap = {"_about": core["datamap"].get("_about", ""), "services": {}, "processors": [], "ignore_tables": [],
-               "tables": {t: {"purposes": [purpose_for(t)]} for t in [ln["table"] for ln in em.get("linked") or []] + [p["table"]]}}
+               "tables": {t: {"purposes": [purpose_for(t)]} for t in [ln["path"][0]["table"] for ln in view["links"]] + [x["table"] for x in view["people"]]}}
     return {"policy": policy, "retention": retention, "breach": breach, "datamap": datamap}
 
 

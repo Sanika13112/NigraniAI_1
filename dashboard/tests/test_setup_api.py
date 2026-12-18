@@ -145,6 +145,164 @@ class Drafting(unittest.TestCase):
             self.assertFalse(any("SECRET" in x for x in lines))
 
 
+HOTEL_EM = json.loads((DASHBOARD.parent / "docs" / "contracts" / "examples" / "entity-map.hotel.json").read_text(encoding="utf-8"))
+HOTEL_SCHEMA = {
+    "profiles": [{"name": n, "type": "text"} for n in ("id", "full_name", "email", "phone", "avatar_url", "created_at")],
+    "booking_guests": [{"name": n, "type": "text"} for n in ("id", "booking_id", "full_name", "email", "phone", "id_number", "age", "gender", "created_at")],
+    "bookings": [{"name": n, "type": "text"} for n in ("id", "user_id", "room_id", "special_request", "created_at")],
+    "payments": [{"name": n, "type": "text"} for n in ("id", "user_id", "booking_id", "gateway_payment_id", "created_at")],
+    "reviews": [{"name": n, "type": "text"} for n in ("id", "user_id", "room_id", "comment", "created_at")],
+    "rooms": [{"name": n, "type": "text"} for n in ("id", "name", "room_type_id")],
+    "room_types": [{"name": n, "type": "text"} for n in ("id", "name")],
+}
+HOTEL_FKS = [{"table": "bookings", "column": "user_id", "ref_table": "profiles", "ref_column": "id"},
+             {"table": "payments", "column": "user_id", "ref_table": "profiles", "ref_column": "id"},
+             {"table": "reviews", "column": "user_id", "ref_table": "profiles", "ref_column": "id"},
+             {"table": "booking_guests", "column": "booking_id", "ref_table": "bookings", "ref_column": "id"},
+             {"table": "bookings", "column": "room_id", "ref_table": "rooms", "ref_column": "id"},
+             {"table": "rooms", "column": "room_type_id", "ref_table": "room_types", "ref_column": "id"}]
+
+
+def hotel_draft():
+    return {"step": 9, "client": {"name": "Test Hotel", "template": "healthcare", "singular": "Customer", "plural": "Customers",
+                                  "db_kind": "supabase"},
+            "entity_map": copy.deepcopy(HOTEL_EM), "consent": {}, "policy": {"purposes": []}, "retention": {"rules": []},
+            "log_mapping": {"source": "log_service"}}
+
+
+class VersionTwoDrafts(unittest.TestCase):
+    """Wizard steps 3-5: several kinds of people, links through middle tables, a category on each column."""
+
+    def setUp(self):
+        self.discovered = sa.describe_schema(HOTEL_SCHEMA, HOTEL_FKS)
+        self.draft = sa.normalise_draft(hotel_draft())
+
+    def test_kept_as_version_2(self):
+        self.assertEqual(self.draft["entity_map"]["config_version"], 2)
+        self.assertEqual(self.draft["entity_map"]["people"][1]["id"], "guest")
+        self.assertEqual(sa._files(self.draft)["entity-map.json"]["config_version"], 2)
+        self.assertEqual(sa.check_draft(self.draft, [{"id": "healthcare"}], self.discovered), [])
+
+    def test_the_contract_example_draft_is_valid(self):
+        ex = json.loads((DASHBOARD.parent / "docs" / "contracts" / "examples" / "setup-draft.hotel.json").read_text(encoding="utf-8"))
+        d = sa.normalise_draft(ex)
+        self.assertEqual(sa.check_draft(d, [{"id": "ecommerce"}], self.discovered), [])
+        self.assertEqual(sa.event_problems(d["events"], CORE["breach"]["events"]), [])
+
+    def test_every_hop_is_checked_against_the_database(self):
+        d = copy.deepcopy(self.draft)
+        d["entity_map"]["links"][3]["path"][0]["column"] = "booking_ref"
+        self.assertEqual(sa.check_draft(d, [{"id": "healthcare"}], self.discovered),
+                         ["column booking_guests.booking_ref was not found in the database"])
+        d = copy.deepcopy(self.draft)
+        d["entity_map"]["personal_data"].append({"table": "guests", "column": "x", "category": "name"})
+        self.assertIn("table 'guests' was not found in the database", sa.check_draft(d, [{"id": "healthcare"}], self.discovered))
+
+    def test_paths_must_end_at_the_person(self):
+        d = copy.deepcopy(self.draft)
+        d["entity_map"]["links"][3]["path"] = d["entity_map"]["links"][3]["path"][:1]
+        problems = sa.check_draft(d, [{"id": "healthcare"}], self.discovered)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("the last hop must end at the person", problems[0])
+        d["entity_map"]["personal_data"][0]["category"] = "secret"
+        self.assertTrue(sa.check_draft(d, [{"id": "healthcare"}], self.discovered))
+
+    def test_rules_from_a_version_2_map(self):
+        sets = sa.build_rule_sets(self.draft, HEALTHCARE, self.discovered, CORE)
+        self.assertEqual(set(sets["datamap"]["tables"]), {"profiles", "booking_guests", "bookings", "payments", "reviews"})
+        er = next(r for r in sets["retention"]["rules"] if r["type"] == "erasure")
+        self.assertIn("delete_guests_on_their_bookings", er["steps"], "a link through a middle table is erased too")
+        self.assertEqual([a["table"] for a in sets["policy"]["activities"]], ["bookings", "payments", "reviews"],
+                         "consent activities: one-hop links only (two hops can't be expressed there yet)")
+        self.assertEqual(sets["policy"]["principal"], {"table": "profiles", "id_column": "id"})
+
+    def test_activation_writes_a_version_2_folder(self):
+        sets = sa.build_rule_sets(self.draft, HEALTHCARE, self.discovered, CORE)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = sa.write_client(Path(tmp), self.draft, sets)
+            cfg = cc.load_client(target)
+        self.assertEqual(cfg["entity_map"]["source_version"], 2)
+        self.assertEqual([p["id"] for p in cfg["entity_map"]["people"]], ["customer", "guest"])
+
+    def test_the_reference_matches_in_either_version(self):
+        ref = sa.load_reference(TEMPLATES / "ecommerce")
+        v1 = cc._entity_map_v1(cc._Data("entity-map.json", ref["entity_map"]))
+        v2 = cc.v1_to_v2(v1, "Customer")
+        self.assertTrue(sa._same_entity_map(v2, ref["entity_map"], "Customer"))
+        v2["links"][0]["on_erasure"] = "anonymise"
+        self.assertFalse(sa._same_entity_map(v2, ref["entity_map"], "Customer"))
+
+
+class LinkPaths(unittest.TestCase):
+    def setUp(self):
+        self.discovered = sa.describe_schema(HOTEL_SCHEMA, HOTEL_FKS)
+
+    def test_paths_through_middle_tables(self):
+        paths = {p["table"]: p for p in sa.link_paths(self.discovered, "profiles", "id")}
+        self.assertEqual(list(paths), ["bookings", "payments", "reviews", "booking_guests"], "shortest first")
+        self.assertEqual(paths["booking_guests"]["path"], HOTEL_EM["links"][3]["path"], "the path the hotel's entity map uses")
+        self.assertNotIn("rooms", paths, "rooms point away from people, not at them")
+        self.assertEqual(paths["booking_guests"]["label"], "Booking guests")
+
+    def test_hop_limit_and_sign_in_table(self):
+        self.assertEqual([p["table"] for p in sa.link_paths(self.discovered, "profiles", "id", max_hops=1)],
+                         ["bookings", "payments", "reviews"])
+        disc = sa.describe_schema({"users": [{"name": "id"}], "auth_users": [{"name": "id"}], "sessions": [{"name": "id"}, {"name": "user_id"}]},
+                                  [{"table": "sessions", "column": "user_id", "ref_table": "auth_users", "ref_column": "id"}])
+        self.assertEqual(sa.link_paths(disc, "users", "id"), [])
+        got = sa.link_paths(disc, "users", "id", {"table": "auth_users", "id": "id", "column": "auth_id"})
+        self.assertEqual(got[0]["path"], [{"table": "sessions", "column": "user_id", "to": "auth_users.id"}])
+
+
+class DryRun(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(DASHBOARD))
+        from test_shop_db import FakeDB
+
+        class DB(FakeDB):
+            def schema(self):
+                return {t: [{"name": c} for c in self.columns(t)] for t in self.t}
+
+            def count(self, table, where=None):
+                return len(self.t[table])
+        self.DB = DB
+        self.view = sa.entity_view(sa.normalise_draft(hotel_draft()))
+        self.data = {
+            "profiles": [{"id": 1, "full_name": "A", "email": "a@x.in", "phone": None, "created_at": "2026-01-01"},
+                         {"id": 2, "full_name": "B", "email": "b@x.in", "phone": None, "created_at": "2026-01-01"}],
+            "booking_guests": [{"id": 7, "booking_id": 10, "full_name": "G", "email": None, "phone": None, "created_at": "2026-01-02"}],
+            "bookings": [{"id": 10, "user_id": 1, "created_at": "2026-01-02"}, {"id": 11, "user_id": 1, "created_at": "2026-02-02"}],
+            "payments": [], "reviews": [{"id": 30, "user_id": 2}],
+        }
+
+    def run_checks(self, data):
+        rules = {"rules": [{"type": "inactivity", "keep": {"n": 3, "unit": "years"}, "notice_hours": 48}]}
+        return {c["id"]: c for c in sa.dry_run_checks(self.DB(data), self.view, {}, {}, rules)}
+
+    def test_every_read_runs(self):
+        c = self.run_checks(self.data)
+        self.assertTrue(all(x["ok"] for x in c.values()), c)
+        self.assertEqual(c["people:customer"]["text"], "2 customers in profiles")
+        self.assertEqual(c["links:customer:guests_on_their_bookings"]["text"],
+                         "Guests on their bookings: 1 rows for 1 of the 2 sampled customers (2 hops)")
+        self.assertIn("2 people checked for inactivity", c["inactivity"]["text"])
+
+    def test_a_failing_read_is_the_finding(self):
+        data = dict(self.data)
+        del data["reviews"]
+        c = self.run_checks(data)
+        self.assertFalse(c["links:customer:reviews"]["ok"])
+        self.assertTrue(c["links:customer:bookings"]["ok"], "the other checks still run")
+
+    def test_rows_hidden_by_row_level_security(self):
+        class Hidden(self.DB):
+            def select(self, table, *a, **k):
+                return []
+        c = {x["id"]: x for x in sa.dry_run_checks(Hidden(self.data), self.view, {}, {}, {})}
+        self.assertFalse(c["people:customer"]["ok"])
+        self.assertIn("row-level security", c["people:customer"]["text"])
+
+
 class EventNames(unittest.TestCase):
     """Detectors D5 and D7 watch the client's own events; the draft names them in the client's logs."""
 

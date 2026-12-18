@@ -975,11 +975,14 @@ refused to everyone else, whatever their policies say.
 | `POST /api/setup/test-db` | `{kind, url}` or `{kind: "supabase", supabase_url, service_key}` → the connector's `test()`; when the login can write, also `read_only_sql` to create a read-only user |
 | `POST /api/setup/discover` | same body → `{tables, personal_columns, foreign_keys, principal_candidates}` from table and column **names** (no values are read) |
 | `GET /api/setup/templates` | the industry templates |
+| `POST /api/setup/paths` | `{table, key, auth_link?}` → every table that leads to that kind of person through the scan's links, each with its shortest path (up to 4 hops), for the Linked data step |
+| `GET /api/setup/events` | the events detectors D5 and D7 watch, with the names the draft gives them so far |
 | `PUT /api/setup/draft` | saves the draft → `{saved, baseline: {ok, issues}, problems}`: names that don't exist in the database, client folder rules, anything weaker than the template's legal floor |
+| `POST /api/setup/dry-run` | the connection again → every page's reads run once on the real data with the saved draft (counts only), and the page plan activation would give |
 | `POST /api/setup/activate` | only when there are no problems: writes `clients/<id>/` (the three client files and the four starting rule sets) and returns the `.env` lines to add |
 | `GET /api/setup/log-status` | `{source, last_line_at, lines_24h}` |
 
-**Secrets are never stored.** The connection URL or key is sent with `test-db` and `discover` only. It is
+**Secrets are never stored.** The connection URL or key is sent with `test-db`, `discover` and `dry-run` only. It is
 removed from the draft, and error messages hide it. Activation prints `.env` lines with placeholders for the
 admin to fill in. The draft accepts the wizard's own field names as well as the contract's (C2, C3).
 

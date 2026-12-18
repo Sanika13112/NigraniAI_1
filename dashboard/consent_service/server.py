@@ -227,16 +227,17 @@ def _key(label):
     return re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
 
 
-def erasure_labels():
+def erasure_labels(em=None):
     """{key: label} for every check and "remaining" count in /api/retention/erasure, from the entity map's
     main kind of person (all its links, including those through middle tables), so the dashboard can show
     any client's keys without knowing them."""
-    p = shop_db.first_person(ENTITY_MAP)
+    em = em or ENTITY_MAP
+    p = shop_db.first_person(em)
     if not p:
         return {}
     c, e = p["columns"], p.get("erasure") or {}
-    links = shop_db.links_of(ENTITY_MAP, p)
-    sessions = shop_db.links_of(ENTITY_MAP, p, "session_tables")
+    links = shop_db.links_of(em, p)
+    sessions = shop_db.links_of(em, p, "session_tables")
     labels = {}
     if c.get("name") and e.get("anonymised_name"):
         labels["profile_anonymised"] = "Profile anonymised"
@@ -289,24 +290,30 @@ def _latest(read):
     return {"state": "connected", "last_ago": page_plan.ago((datetime.now(timezone.utc) - t).total_seconds())}
 
 
-def capability_facts(token):
-    """What the page plan is built from: the database, the log sources and the client's setup (page_plan.build_plan)."""
+def log_facts(client, token, own_store):
+    """(app logs, database activity) states for a client: NigraniAI's shared Supabase log tables have no client
+    column (they hold ShopSmart's logs), so they count only for a client set up to use them; logs sent to the log
+    service are read from ClickHouse when this copy has it (own_store)."""
     newest = [("select", "logged_at"), ("order", "logged_at.desc"), ("limit", "1")]
-    try:
-        database = {"state": "connected", "tables": len(DB.schema()), "kind": DB_NAMES.get(DB.kind, DB.kind)}
-    except Exception as e:
-        sys.stderr.write(f"[consent] page plan: the client's database can't be read: {type(e).__name__}: {e}\n")
-        database = {"state": "error", "tables": 0, "kind": DB_NAMES.get(DB.kind, DB.kind)}
-    # Logs sent to the log service live in ClickHouse under this client's id. NigraniAI's shared Supabase log
-    # tables have no client column (they hold ShopSmart's logs), so they count only for a client set up to use them.
-    shared = (CLIENT.get("logs") or {}).get("source", "guardrail_tables") == "guardrail_tables"
-    if shared or log_store.enabled():
+    shared = (client.get("logs") or {}).get("source", "guardrail_tables") == "guardrail_tables"
+    if shared or own_store:
         app = _latest(lambda: gr_get("activity_logs", newest, token))
     else:
         app = {"state": "off", "last_ago": None}
     if app["state"] == "off" and not shared:
         app["state"] = "waiting"                     # the log service was chosen in setup; nothing can be read yet
     activity = _latest(lambda: gr_get("database_logs", newest, token)) if shared else {"state": "off", "last_ago": None}
+    return app, activity
+
+
+def capability_facts(token):
+    """What the page plan is built from: the database, the log sources and the client's setup (page_plan.build_plan)."""
+    try:
+        database = {"state": "connected", "tables": len(DB.schema()), "kind": DB_NAMES.get(DB.kind, DB.kind)}
+    except Exception as e:
+        sys.stderr.write(f"[consent] page plan: the client's database can't be read: {type(e).__name__}: {e}\n")
+        database = {"state": "error", "tables": 0, "kind": DB_NAMES.get(DB.kind, DB.kind)}
+    app, activity = log_facts(CLIENT, token, log_store.enabled())
     p = shop_db.first_person(ENTITY_MAP)
     e = (p or {}).get("erasure") or {}
     fm = read_doc("policy").get("field_map") or {}
@@ -4675,7 +4682,8 @@ ROUTE_ACTIONS = [
     ("POST", r"/api/incidents", "breach:CreateIncident"),
     ("PUT", r"/api/incidents/BR-[\w-]+", "breach:UpdateIncident"),
     ("GET", r"/api/setup/(state|templates|log-status|events)", "setup:Read"),
-    ("POST", r"/api/setup/(test-db|discover|activate)", "setup:Write"),
+    ("POST", r"/api/setup/(test-db|discover|activate|dry-run)", "setup:Write"),
+    ("POST", r"/api/setup/paths", "setup:Read"),
     ("PUT", r"/api/setup/draft", "setup:Write"),
 ]
 
@@ -4727,6 +4735,62 @@ def setup_events():
     return {"events": [{"id": k, "text": v.get("text", ""), "example": v.get("example", ""), "name": named.get(k, ""),
                         "detectors": [d["id"] for d in core.get("detectors") or [] if d.get("event") == k]}
                        for k, v in (core.get("events") or {}).items()]}
+
+
+def setup_paths(body):
+    """Suggested link paths to one kind of person (wizard step 5), from the last scan's links."""
+    disc = _setup_json("discover.json")
+    if not disc:
+        raise setup_api.SetupError("scan the database first (Scan step)")
+    table, key = str(body.get("table") or ""), str(body.get("key") or "id")
+    names = {t["name"]: {c["name"] for c in t["columns"]} for t in disc.get("tables") or []}
+    if table not in names or key not in names[table]:
+        raise setup_api.SetupError(f"{table}.{key} was not found in the scanned database")
+    al = body.get("auth_link") if isinstance(body.get("auth_link"), dict) else None
+    if al and (al.get("table") not in names or al.get("id") not in names.get(al.get("table"), set())):
+        raise setup_api.SetupError("the sign-in table in auth_link was not found in the scanned database")
+    return {"person": f"{table}.{key}", "paths": setup_api.link_paths(disc, table, key, al)}
+
+
+def setup_dry_run(body, token):
+    """Wizard step 10: every page's reads run once on the real database with the saved draft, and the page
+    plan activation would give. Needs the connection again (it is never stored); nothing is written."""
+    d = _setup_json("draft.json")
+    if not d:
+        raise setup_api.SetupError("save the wizard's draft first")
+    draft = setup_api.normalise_draft(d)
+    problems, issues, sets, _ = setup_check(draft)
+    if problems or issues:
+        return {"ready": False, "problems": problems + issues, "checks": [], "plan": None}
+    view = setup_api.entity_view(draft)
+    settings = setup_api.connector_settings(body)
+    conn = setup_api._connect(body)
+    try:
+        db = shop_db.ShopDB("", conn=conn, kind=settings["DB_KIND"])
+        checks = setup_api.dry_run_checks(db, view, draft.get("consent") or {}, erasure_labels(view), sets["retention"])
+        for c in checks:                                  # database errors may quote the connection settings
+            c["text"] = setup_api._scrub(c["text"], settings)
+        tables = next((len(db.schema()) for c in checks if c["id"] == "database" and c["ok"]), 0)
+    finally:
+        conn.close()
+    app, activity = log_facts(draft["client"], token, False)
+    p = view["people"][0]
+    events = sets["breach"].get("events") or {}
+    facts = {
+        "database": {"state": "connected" if tables else "error", "tables": tables,
+                     "kind": DB_NAMES.get(settings["DB_KIND"], settings["DB_KIND"])},
+        "app_logs": app, "db_logs": {"state": "off", "last_ago": None}, "db_activity": activity,
+        "people": (p.get("label") or {}).get("plural") or draft["client"]["principal_label"]["plural"],
+        "consent_mapping": bool((draft.get("consent") or {}).get("notice_version") or (draft.get("consent") or {}).get("consented_at")),
+        "erasure_columns": bool(p["erasure"].get("requested_at") or p["erasure"].get("erased_at")),
+        "activity_signals": bool(shop_db.links_of(view, p, "activity")),
+        "retention_rules": bool(sets["retention"].get("rules")),
+        "detectors": [{"id": x["id"], "source": x.get("source"),
+                       **({"event": events.get(x["event"], {}).get("text") or x["event"]} if unmapped(x) else {})}
+                      for x in sets["breach"].get("detectors") or []],
+    }
+    plan = page_plan.build_plan(facts, now_iso(), "activate")
+    return {"ready": all(c["ok"] for c in checks), "problems": [], "checks": checks, "plan": plan}
 
 
 def setup_state():
@@ -4888,6 +4952,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, setup_events())
             if method == "GET" and p == "/api/setup/log-status":
                 return self.send(200, log_status(self.token()))
+            if method == "POST" and p == "/api/setup/paths":
+                return self.send(200, setup_paths(self.body()))
+            if method == "POST" and p == "/api/setup/dry-run":
+                return self.send(200, setup_dry_run(self.body(), self.token()))
             if method == "POST" and p == "/api/setup/test-db":
                 return self.send(200, setup_api.test_db(self.body()))
             if method == "POST" and p == "/api/setup/discover":
