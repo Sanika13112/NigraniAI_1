@@ -11,10 +11,10 @@
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <script>
   // Apply saved theme before first paint (default: light).
-  try { document.documentElement.dataset.theme = localStorage.getItem("theme") === "dark" ? "dark" : "light"; }
+  try { const t = localStorage.getItem("theme"); document.documentElement.dataset.theme = t === "dark" || t === "cyber" ? t : "light"; }
   catch { document.documentElement.dataset.theme = "light"; }
 </script>
-<link rel="stylesheet" href="style.css?v=79">
+<link rel="stylesheet" href="style.css?v=85">
 <script src="config.js?v=17"></script>
 </head>
 <body>
@@ -104,6 +104,7 @@
       <button data-view="breach" aria-label="Breach Response"><svg><use href="#i-breach"/></svg><span>Breach Response</span></button>
       <button data-view="anomaly" aria-label="Anomaly detection"><svg><use href="#i-pulse"/></svg><span>Anomaly detection</span></button>
       <button data-view="ai" aria-label="AI Assistant" class="nav-ai"><svg><use href="#i-ai"/></svg><span>AI Assistant</span></button>
+      <button data-view="setup" aria-label="Setup" hidden><svg><use href="#i-gear"/></svg><span>Setup</span></button>
       <button data-view="iam" aria-label="Access management" hidden><svg><use href="#i-key"/></svg><span>Access (IAM)</span></button>
       <button data-view="readiness" aria-label="DPDP readiness" hidden><svg><use href="#i-gauge"/></svg><span>Readiness score</span></button>
       <button data-view="evidence" aria-label="Evidence &amp; audit" hidden><svg><use href="#i-ledger"/></svg><span>Evidence &amp; audit</span></button>
@@ -118,7 +119,7 @@
         <button role="menuitem" data-acct="usage" data-need="usage:ViewOwnUsage|usage:ViewAllUsage" hidden><svg><use href="#i-meter"/></svg>Usage &amp; plan</button>
         <button role="menuitem" data-acct="activity"><svg><use href="#i-activity"/></svg>Activity</button>
         <button role="menuitem" data-acct="system" data-need="system:ReadStatus" hidden><svg><use href="#i-server"/></svg>System status</button>
-        <div class="acct-theme"><span>Theme</span><div class="seg" role="radiogroup" aria-label="Theme"><button role="radio" data-theme-pref="light" aria-label="Light"><svg><use href="#i-sun"/></svg></button><button role="radio" data-theme-pref="dark" aria-label="Dark"><svg><use href="#i-moon"/></svg></button><button role="radio" data-theme-pref="system" aria-label="System">Auto</button></div></div>
+        <div class="acct-theme"><span>Theme</span><div class="seg" role="radiogroup" aria-label="Theme"><button role="radio" data-theme-pref="light" aria-label="Light"><svg><use href="#i-sun"/></svg></button><button role="radio" data-theme-pref="dark" aria-label="Dark"><svg><use href="#i-moon"/></svg></button><button role="radio" data-theme-pref="system" aria-label="System">Auto</button><button role="radio" data-theme-pref="cyber" aria-label="Cyber" title="Cyber"><svg><use href="#i-shield"/></svg></button></div></div>
         <button role="menuitem" id="logoutBtn" class="acct-out"><svg><use href="#i-out"/></svg>Sign out</button>
       </div>
       <button id="acctBtn" class="acct-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="acctMenu">
@@ -447,23 +448,29 @@
       </div>
       <div id="acToast" class="ttoast" role="status" hidden></div>
     </section>
+
+    <!-- SETUP -->
+    <section id="view-setup" class="view" hidden>
+      <div id="setupBody"></div>
+    </section>
   </main>
 </div>
 
-<script src="telemetry.js?v=16"></script>
-<script src="consent.js?v=40"></script>
-<script src="retention.js?v=10"></script>
-<script src="breach.js?v=15"></script>
-<script src="dashboard.js?v=11"></script>
-<script src="ai.js?v=12"></script>
-<script src="account.js?v=9"></script>
+<script src="telemetry.js?v=18"></script>
+<script src="consent.js?v=45"></script>
+<script src="retention.js?v=15"></script>
+<script src="breach.js?v=17"></script>
+<script src="dashboard.js?v=17"></script>
+<script src="ai.js?v=14"></script>
+<script src="account.js?v=14"></script>
 <script src="iam.js?v=5"></script>
-<script src="usage.js?v=6"></script>
-<script src="readiness.js?v=10"></script>
+<script src="usage.js?v=8"></script>
+<script src="readiness.js?v=12"></script>
 <script src="evidence.js?v=3"></script>
-<script src="anomaly.js?v=3"></script>
-<script src="datamap.js?v=13"></script>
+<script src="anomaly.js?v=5"></script>
+<script src="datamap.js?v=15"></script>
 <script src="billing.js?v=4"></script>
-<script src="app.js?v=64"></script>
+<script src="setup.js?v=6"></script>
+<script src="app.js?v=71"></script>
 </body>
 </html>

@@ -23,7 +23,7 @@ Read-only bridge to the ShopSmart shop database plus a versioned policy store.
   from the provider's catalogue (provider.json); invoices with GST are issued when a billing cycle
   closes and paid with Razorpay (data/billing.json).
 
-This copy is built for one client (CLIENT_NAME in .env) and handed over to them.
+This copy is built for one client (its client folder, NIGRANI_CLIENT_DIR) and handed over to them.
 
 Run the service:        python3 consent_service/server.py      (http://localhost:8091)
 Provider commands:      python3 consent_service/server.py help
@@ -62,19 +62,21 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
+import client_config
 import dpdp_baseline
+import log_store
+import setup_api
+import page_plan
+import shop_db                       # after setup_api, which puts dashboard/ (the connectors package) on the path
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 HISTORY = DATA / "history"
 POLICY_FILE = DATA / "policy.json"
-DEFAULT_POLICY = ROOT / "default_policy.json"
 RETENTION_FILE = DATA / "retention.json"
 RETENTION_HISTORY = DATA / "retention_history"
-DEFAULT_RETENTION = ROOT / "default_retention.json"
 BREACH_FILE = DATA / "breach.json"
 BREACH_HISTORY = DATA / "breach_history"
-DEFAULT_BREACH = ROOT / "default_breach.json"
 INCIDENTS_FILE = DATA / "incidents.json"
 
 
@@ -89,8 +91,6 @@ def load_env():
 
 
 load_env()
-SHOP_URL = os.getenv("SHOP_SUPABASE_URL", "").rstrip("/")
-SHOP_KEY = os.getenv("SHOP_SUPABASE_SERVICE_KEY", "")
 AUTH_URL = os.getenv("SUPABASE_URL", "").rstrip("/")          # NigraniAI project (dashboard login)
 AUTH_ANON = os.getenv("GUARDRAIL_ANON_KEY", "")
 GR_SCHEMA = os.getenv("SUPABASE_DB_SCHEMA", "guardrail")
@@ -114,59 +114,43 @@ def now_iso():
 
 
 # ---------------------------------------------------------------- the client this copy is built for
-# One copy of this system is built for and handed over to one client company. Its name appears in
-# the dashboard, notices, invoices and the AI's instructions; its data sources are the .env settings.
-CLIENT_NAME = (os.getenv("CLIENT_NAME") or "ShopSmart").strip()
-CLIENT_ID = (os.getenv("CLIENT_ID") or re.sub(r"[^a-z0-9]+", "-", CLIENT_NAME.lower()).strip("-") or "client").strip()
+# One copy of this system is built for and handed over to one client company. Who it is (name, industry,
+# what its users are called) and where its data is come from its client folder (NIGRANI_CLIENT_DIR,
+# see client_config.py); secrets stay in .env. CLIENT_NAME / CLIENT_ID in .env still work, but the
+# client folder wins.
+# First run: when the client folder doesn't exist yet, the service starts in setup mode. Only sign-in and the
+# Setup wizard work (root user); activating a client writes the folder, and the next start runs normally.
+SETUP_MODE = False
+try:
+    CLIENT_CFG = client_config.load_client()
+except client_config.ConfigError as _e:
+    if client_config.client_dir().exists():
+        sys.exit(f"[consent] cannot start: {_e}")
+    SETUP_MODE = True
+    CLIENT_CFG = client_config.setup_placeholder()
+CLIENT = CLIENT_CFG["client"]
+ENTITY_MAP = CLIENT_CFG["entity_map"]
+CLIENT_NAME = CLIENT["name"]
+CLIENT_ID = CLIENT["client_id"]
+# The client's own database, read-only, whatever kind it is (Supabase, PostgreSQL, MySQL): see shop_db.py.
+DB = shop_db.ShopDB(CLIENT["database"]["env_prefix"])
+# Starting rule sets (and the DPDP floor, see baseline_of): the client folder's own copy, else its template's.
+_starting = {n: client_config.starting_file(CLIENT_CFG, f"default_{n}.json") for n in ("policy", "retention", "breach", "datamap")}
+_missing = [n for n, f in _starting.items() if f is None]
+if _missing:
+    sys.exit(f"[consent] cannot start: no starting {', '.join(_missing)} rules: expected default_<name>.json in "
+             f"{CLIENT_CFG['dir']} or {client_config.templates_dir(CLIENT_CFG) / CLIENT['template']}")
+DEFAULT_POLICY, DEFAULT_RETENTION, DEFAULT_BREACH, DEFAULT_DATAMAP = (_starting[n] for n in ("policy", "retention", "breach", "datamap"))
+for _k, _v in (("CLIENT_NAME", CLIENT_NAME), ("CLIENT_ID", CLIENT_ID)) if not SETUP_MODE else ():
+    if os.getenv(_k) and os.getenv(_k).strip() != _v:
+        print(f"[consent] warning: {_k}={os.getenv(_k).strip()!r} in .env differs from client.json ({_v!r}); "
+              f"using client.json ({CLIENT_CFG['dir']})", file=sys.stderr)
 
 
-# ---------------------------------------------------------------- Supabase (read-only)
-def shop_get(path, params=None, accept_openapi=False, count=False):
-    """GET from the shop database. With count=True returns (rows, total) using count=exact."""
-    url = f"{SHOP_URL}/rest/v1{path}"
-    if params:
-        url += "?" + urllib.parse.urlencode(params)
-    headers = {"apikey": SHOP_KEY, "Authorization": f"Bearer {SHOP_KEY}"}
-    if accept_openapi:
-        headers["Accept"] = "application/openapi+json"
-    if count:
-        headers["Prefer"] = "count=exact"
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    # Retry transient failures (network, timeouts, 5xx); a 4xx is a real answer.
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=20) as r:
-                if count:
-                    total = (r.headers.get("Content-Range") or "*/0").split("/")[-1]
-                    return json.load(r), int(total) if total.isdigit() else None
-                return json.load(r)
-        except urllib.error.HTTPError as e:
-            if e.code < 500 or attempt == 2:
-                raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
-            if attempt == 2:
-                raise
-        time.sleep(0.4 * (attempt + 1))
-
-
-_schema_cache = {"at": 0, "value": None}
-_schema_lock = threading.Lock()
-
-
+# ---------------------------------------------------------------- the client's database (read-only, shop_db.py)
 def shop_schema():
-    with _schema_lock:
-        return _shop_schema()
-
-
-def _shop_schema():
-    if time.time() - _schema_cache["at"] > 30 or _schema_cache["value"] is None:
-        spec = shop_get("/", accept_openapi=True)
-        tables = {}
-        for name, d in (spec.get("definitions") or {}).items():
-            tables[name] = [{"name": c, "type": p.get("format") or p.get("type") or ""}
-                            for c, p in (d.get("properties") or {}).items()]
-        _schema_cache.update(at=time.time(), value=tables)
-    return _schema_cache["value"]
+    """{table: [{name, type}]} of the client's database, refreshed every 30 seconds."""
+    return DB.schema()
 
 
 def shop_rows(table, columns):
@@ -179,15 +163,8 @@ def shop_rows(table, columns):
     keep = [c for c in wanted if c not in BLOCKED_COLUMNS]
     if not keep:
         return {"columns": [], "blocked": sorted(set(wanted) & BLOCKED_COLUMNS), "rows": []}
-    rows, off = [], 0
-    while True:
-        # select=* then project: column names in this schema may contain dots/parentheses.
-        page = shop_get(f"/{urllib.parse.quote(table)}", {"select": "*", "limit": 1000, "offset": off})
-        rows += [{c: r.get(c) for c in keep} for r in page]
-        if len(page) < 1000:
-            break
-        off += 1000
-    return {"columns": keep, "blocked": sorted(set(wanted) & BLOCKED_COLUMNS), "rows": rows}
+    rows = DB.all_rows(table, keep)
+    return {"columns": keep, "blocked": sorted(set(wanted) & BLOCKED_COLUMNS), "rows": [{c: r.get(c) for c in keep} for r in rows]}
 
 
 # ---------------------------------------------------------------- filtered queries (server-side counts and pages)
@@ -197,7 +174,7 @@ FILTER_OPS = {"lt", "lte", "gt", "gte", "eq", "neq"}
 
 
 def shop_query(table, columns, filters, order=None, limit=50, offset=0):
-    """Filtered, ordered, paged rows of a shop table plus the exact total.
+    """Filtered, ordered, paged rows of a table plus the exact total.
 
     Filters are "column.op.value" with op in lt/lte/gt/gte/eq/neq/is/null/notnull.
     Filtering on blocked (personal) columns is refused; returned rows are minimised.
@@ -206,42 +183,34 @@ def shop_query(table, columns, filters, order=None, limit=50, offset=0):
     if table not in schema:
         raise ValueError(f"unknown table: {table}")
     existing = [c["name"] for c in schema[table]]
-    params = [("select", "*"), ("limit", str(max(0, min(int(limit), 1000)))), ("offset", str(max(0, int(offset))))]
+    where = []
     for f in filters:
         parts = f.split(".", 2)
         col, op = parts[0], parts[1] if len(parts) > 1 else ""
         val = parts[2] if len(parts) > 2 else ""
         if not SAFE_COL.match(col) or col not in existing or col in BLOCKED_COLUMNS:
             raise ValueError(f"cannot filter on column: {col}")
-        if op == "null":
-            params.append((col, "is.null"))
+        if op == "null" or (op == "is" and val == "null"):
+            where.append([col, "is_null", None])
         elif op == "notnull":
-            params.append((col, "not.is.null"))
-        elif op == "is" and val in ("true", "false", "null"):
-            params.append((col, f"is.{val}"))
+            where.append([col, "not_null", None])
+        elif op == "is" and val in ("true", "false"):
+            where.append([col, "eq", val == "true"])
         elif op in FILTER_OPS and SAFE_VAL.match(val):
-            params.append((col, f"{op}.{val}"))
+            where.append([col, op, val])
         else:
             raise ValueError(f"invalid filter: {f}")
+    sort = None
     if order:
         col, _, direction = order.partition(".")
         if not SAFE_COL.match(col) or col not in existing or direction not in ("asc", "desc"):
             raise ValueError(f"invalid order: {order}")
-        params.append(("order", f"{col}.{direction}.nullslast"))
-    rows, total = shop_get(f"/{urllib.parse.quote(table)}", params, count=True)
+        sort = f"{col} {direction.upper()}"
     wanted = existing if columns == ["*"] else [c for c in columns if c in existing]
     keep = [c for c in wanted if c not in BLOCKED_COLUMNS]
+    rows = DB.select(table, keep or "*", where or None, sort, max(0, min(int(limit), 1000)), max(0, int(offset)))
+    total = DB.count(table, where or None)
     return {"columns": keep, "rows": [{c: r.get(c) for c in keep} for r in rows], "total": total}
-
-
-def _all(table, select="*", extra=None):
-    rows, off = [], 0
-    while True:
-        page = shop_get(f"/{table}", [("select", select), ("limit", "1000"), ("offset", str(off))] + list(extra or []))
-        rows += page
-        if len(page) < 1000:
-            return rows
-        off += 1000
 
 
 def _ts(v):
@@ -251,98 +220,141 @@ def _ts(v):
         return None
 
 
-ERASED_EMAIL = re.compile(r"erased|deleted|anonym|redacted|\.invalid$", re.I)
+
+
+def _key(label):
+    """A display label as a reply key: "Active sessions" -> "active_sessions"."""
+    return re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+
+
+def erasure_labels(em=None):
+    """{key: label} for every check and "remaining" count in /api/retention/erasure, from the entity map's
+    main kind of person (all its links, including those through middle tables), so the dashboard can show
+    any client's keys without knowing them."""
+    em = em or ENTITY_MAP
+    p = shop_db.first_person(em)
+    if not p:
+        return {}
+    c, e = p["columns"], p.get("erasure") or {}
+    links = shop_db.links_of(em, p)
+    sessions = shop_db.links_of(em, p, "session_tables")
+    labels = {}
+    if c.get("name") and e.get("anonymised_name"):
+        labels["profile_anonymised"] = "Profile anonymised"
+    if c.get("email"):
+        labels["email_replaced"] = "Email replaced"
+    if c.get("phone"):
+        labels["phone_removed"] = "Phone removed"
+    if e.get("marketing_column"):
+        labels["marketing_off"] = "Marketing off"
+    for ln in links:
+        if ln["on_erasure"] == "delete":
+            labels[f"{_key(ln['label'])}_deleted"] = f"{ln['label']} deleted"
+    if sessions:
+        labels["sessions_revoked"] = "Sessions revoked"
+    for ln in links:
+        if ln["on_erasure"] != "keep":
+            labels[_key(ln["label"])] = ln["label"]
+    if sessions:
+        labels["active_sessions"] = "Active sessions"
+    return labels
 
 
 def erasure_status(delay_seconds, marketing_column):
-    """Erasure requests with a per-customer checklist, computed here so the
-    browser gets only true/false answers, never the personal data itself."""
-    now = datetime.now(timezone.utc)
-    cols = [c["name"] for c in shop_schema().get("customers", [])]
-    if marketing_column and marketing_column not in cols:
-        marketing_column = ""
-    reqs = _all("customers", "*", [("or", "(deletion_requested_at.not.is.null,erased_at.not.is.null)")])
-    if not reqs:
-        return {"requests": [], "checked_at": now.isoformat(timespec="seconds")}
-    ids = ",".join(str(r["id"]) for r in reqs)
-    count_by = lambda rows, key: {str(k): sum(1 for r in rows if str(r.get(key)) == str(k)) for k in {r.get(key) for r in rows}}
-    addresses = count_by(_all("customer_addresses", "customer_id", [("customer_id", f"in.({ids})")]), "customer_id")
-    wishlist = count_by(_all("customer_wishlist", "customer_id", [("customer_id", f"in.({ids})")]), "customer_id")
-    reviews = count_by(_all("product_reviews", "customer_id", [("customer_id", f"in.({ids})")]), "customer_id")
-    users = ",".join(str(r["auth_user_id"]) for r in reqs if r.get("auth_user_id") is not None) or "0"
-    tokens = _all("auth_refresh_tokens", "user_id,revoked,expires_at", [("user_id", f"in.({users})")])
-    active = {}
-    for t in tokens:
-        exp = _ts(t.get("expires_at"))
-        if not t.get("revoked") and exp and exp > now:
-            active[str(t["user_id"])] = active.get(str(t["user_id"]), 0) + 1
-    out = []
-    for r in reqs:
-        asked = _ts(r.get("deletion_requested_at"))
-        done = _ts(r.get("erased_at"))
-        due = asked + timedelta(seconds=delay_seconds) if asked else None
-        cid = str(r["id"])
-        checks = {
-            "profile_anonymised": (r.get("name") or "").strip().lower() == "erased customer",
-            "email_replaced": bool(ERASED_EMAIL.search(r.get("email") or "")) or not r.get("email"),
-            "phone_removed": not r.get("phone"),
-            "marketing_off": (r.get(marketing_column) in (False, None)) if marketing_column else None,
-            "addresses_deleted": addresses.get(cid, 0) == 0,
-            "wishlist_deleted": wishlist.get(cid, 0) == 0,
-            "sessions_revoked": active.get(str(r.get("auth_user_id")), 0) == 0,
-        }
-        remaining = {"addresses": addresses.get(cid, 0), "wishlist": wishlist.get(cid, 0),
-                     "active_sessions": active.get(str(r.get("auth_user_id")), 0), "reviews": reviews.get(cid, 0)}
-        complete = all(v for v in checks.values() if v is not None)
-        if done and complete:
-            status = "completed" if not due or done <= due else "completed_late"
-        elif done:
-            status = "incomplete"            # marked erased, but data remains
-        else:
-            status = "overdue" if due and now > due else "pending"
-        out.append({"id": cid, "requested_at": r.get("deletion_requested_at"), "erased_at": r.get("erased_at"),
-                    "due_at": due.isoformat() if due else None, "status": status, "checks": checks, "remaining": remaining})
-    return {"requests": sorted(out, key=lambda x: str(x["requested_at"]), reverse=True), "checked_at": now.isoformat(timespec="seconds")}
+    """Erasure requests of the client's main kind of person, each with its checklist (shop_db.py)."""
+    return shop_db.erasure_status(DB, ENTITY_MAP, erasure_labels(), delay_seconds, marketing_column)
 
 
 def inactivity_status(after_days, notice_hours, limit=200):
-    """Customers approaching or past the inactivity erasure deadline.
-    Last activity = latest sign-in (session token issued) or order."""
-    now = datetime.now(timezone.utc)
-    custs = _all("customers", "id,auth_user_id,erased_at")
-    last_login, last_order = {}, {}
-    for t in _all("auth_refresh_tokens", "user_id,created_at"):
-        k, v = str(t["user_id"]), t.get("created_at")
-        if v and v > last_login.get(k, ""):
-            last_login[k] = v
-    for o in _all("customer_orders", "customer_id,created_at"):
-        k, v = str(o["customer_id"]), o.get("created_at")
-        if v and v > last_order.get(k, ""):
-            last_order[k] = v
-    keep, notice = timedelta(days=after_days), timedelta(hours=notice_hours)
-    rows = []
-    for c in custs:
-        if c.get("erased_at"):
-            continue
-        cands = [x for x in (last_login.get(str(c.get("auth_user_id"))), last_order.get(str(c["id"]))) if x]
-        last = _ts(max(cands)) if cands else None
-        if not last:
-            rows.append({"id": str(c["id"]), "last_activity": None, "erase_at": None, "notify_at": None, "status": "no_activity"})
-            continue
-        erase_at = last + keep
-        notify_at = erase_at - notice
-        status = "overdue" if now >= erase_at else "notify" if now >= notify_at else "ok"
-        rows.append({"id": str(c["id"]), "last_activity": last.isoformat(), "erase_at": erase_at.isoformat(),
-                     "notify_at": notify_at.isoformat(), "status": status})
-    rows.sort(key=lambda r: r["erase_at"] or "9999")
-    counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("overdue", "notify", "ok", "no_activity")}
-    return {"customers": len(rows), "counts": counts, "next": next((r for r in rows if r["status"] == "ok"), None),
-            "attention": [r for r in rows if r["status"] in ("overdue", "notify")][:limit]}
+    """People approaching or past the inactivity erasure deadline (shop_db.py)."""
+    return shop_db.inactivity_status(DB, ENTITY_MAP, after_days, notice_hours, limit)
+
+
+# ---------------------------------------------------------------- page plan (contract C7): GET /api/capabilities
+CAPS_TTL = 300
+_caps = {"at": 0.0, "value": None, "runs": 0}
+_caps_lock = threading.Lock()
+DB_NAMES = {"supabase": "Supabase", "postgres": "PostgreSQL", "mysql": "MySQL"}
+
+
+def _latest(read):
+    """{"state", "last_ago"} from a read of the newest line: connected / off (no lines) / error."""
+    try:
+        rows = read()
+    except Exception as e:
+        sys.stderr.write(f"[consent] page plan: a log source can't be read: {type(e).__name__}: {e}\n")
+        return {"state": "error", "last_ago": None}
+    t = _ts((rows or [{}])[0].get("logged_at")) if rows else None
+    if not t:
+        return {"state": "off", "last_ago": None}
+    return {"state": "connected", "last_ago": page_plan.ago((datetime.now(timezone.utc) - t).total_seconds())}
+
+
+def log_facts(client, token, own_store):
+    """(app logs, database activity) states for a client: NigraniAI's shared Supabase log tables have no client
+    column (they hold ShopSmart's logs), so they count only for a client set up to use them; logs sent to the log
+    service are read from ClickHouse when this copy has it (own_store)."""
+    newest = [("select", "logged_at"), ("order", "logged_at.desc"), ("limit", "1")]
+    shared = (client.get("logs") or {}).get("source", "guardrail_tables") == "guardrail_tables"
+    if shared or own_store:
+        app = _latest(lambda: gr_get("activity_logs", newest, token))
+    else:
+        app = {"state": "off", "last_ago": None}
+    if app["state"] == "off" and not shared:
+        app["state"] = "waiting"                     # the log service was chosen in setup; nothing can be read yet
+    activity = _latest(lambda: gr_get("database_logs", newest, token)) if shared else {"state": "off", "last_ago": None}
+    return app, activity
+
+
+def capability_facts(token):
+    """What the page plan is built from: the database, the log sources and the client's setup (page_plan.build_plan)."""
+    try:
+        database = {"state": "connected", "tables": len(DB.schema()), "kind": DB_NAMES.get(DB.kind, DB.kind)}
+    except Exception as e:
+        sys.stderr.write(f"[consent] page plan: the client's database can't be read: {type(e).__name__}: {e}\n")
+        database = {"state": "error", "tables": 0, "kind": DB_NAMES.get(DB.kind, DB.kind)}
+    app, activity = log_facts(CLIENT, token, log_store.enabled())
+    p = shop_db.first_person(ENTITY_MAP)
+    e = (p or {}).get("erasure") or {}
+    fm = read_doc("policy").get("field_map") or {}
+    breach = read_doc("breach")
+    events = breach.get("events") or {}
+    return {
+        "database": database,
+        "app_logs": app,
+        "db_logs": {"state": "off", "last_ago": None},               # the Supabase log reader comes with the log service work
+        "db_activity": activity,
+        "people": ((p.get("label") or {}).get("plural") or CLIENT["principal_label"]["plural"]) if p and p.get("table") else None,
+        "consent_mapping": bool(fm.get("notice_version") or fm.get("consented_at")),
+        "erasure_columns": bool(e.get("requested_at") or e.get("erased_at")),
+        "activity_signals": bool(p and shop_db.links_of(ENTITY_MAP, p, "activity")),
+        "retention_rules": bool(read_doc("retention").get("rules")),
+        "detectors": [{"id": d["id"], "source": d.get("source"), **({"event": events.get(d["event"], {}).get("text") or d["event"]} if unmapped(d) else {})}
+                      for d in breach.get("detectors") or []],
+    }
+
+
+def capabilities(token, force=False):
+    """The page plan, worked out again when older than CAPS_TTL seconds (first time: trigger "start")."""
+    with _caps_lock:
+        if not force and _caps["value"] and time.time() - _caps["at"] < CAPS_TTL:
+            return _caps["value"]
+    plan = page_plan.build_plan(capability_facts(token), now_iso(), "start" if not _caps["runs"] else "refresh")
+    problems = page_plan.check_page_plan(plan)
+    if problems:
+        sys.stderr.write(f"[consent] page plan breaks contract C7: {'; '.join(problems[:5])}\n")
+    with _caps_lock:
+        _caps.update(at=time.time(), value=plan, runs=_caps["runs"] + 1)
+    return plan
 
 
 # ---------------------------------------------------------------- auth (NigraniAI users)
 _token_cache = {}
 _token_lock = threading.Lock()
+
+
+class AuthUnavailable(Exception):
+    """The sign-in service (the NigraniAI Supabase project) can't be reached: no internet, DNS, firewall."""
 
 
 def verify_user(auth_header):
@@ -360,6 +372,8 @@ def verify_user(auth_header):
             email = json.load(r).get("email") or "unknown"
     except urllib.error.HTTPError:
         return None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise AuthUnavailable(str(getattr(e, "reason", e))) from e
     with _token_lock:
         _token_cache[token] = (email, time.time() + 60)
     return email
@@ -450,16 +464,33 @@ CATEGORIES = {"confidentiality", "integrity", "availability"}
 SEVERITIES = ["low", "medium", "high", "critical"]
 
 
-def validate_detector(d):
+EVENT_KEY = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+
+def unmapped(d):
+    """A detector that watches one of the client's own events (d["event"], e.g. "list_viewed") and doesn't yet
+    know the name the client's logs use for it: its event condition is still empty. It isn't run."""
+    return bool(d.get("event")) and any(m.get("field") == "event" and not str(m.get("value") or "").strip()
+                                        for m in d.get("match") or [])
+
+
+def validate_detector(d, events=None):
     did = d.get("id") or "?"
     fields = DETECTOR_FIELDS.get(d.get("source"))
     if not fields:
         raise ValueError(f"detector {did}: unknown log source {d.get('source')}")
     if d.get("category") not in CATEGORIES or d.get("severity") not in SEVERITIES:
         raise ValueError(f"detector {did}: invalid category or severity")
+    if d.get("event") is not None:
+        if not isinstance(d["event"], str) or not EVENT_KEY.match(d["event"]) or (events is not None and d["event"] not in events):
+            raise ValueError(f"detector {did}: unknown event {d.get('event')!r}")
+        if sum(1 for m in d.get("match") or [] if m.get("field") == "event" and m.get("op") == "eq") != 1:
+            raise ValueError(f"detector {did}: a detector for an event needs exactly one 'event equals' condition")
     for m in d.get("match") or []:
         if m.get("field") not in fields or m.get("op") not in DETECTOR_OPS:
             raise ValueError(f"detector {did}: invalid condition on {m.get('field')}")
+        if d.get("event") and m.get("field") == "event" and not str(m.get("value") or "").strip():
+            continue                                   # the client's name for this event isn't known yet
         if not SAFE_VAL.match(str(m.get("value", ""))) and not (m.get("op") == "in" and re.fullmatch(r"[A-Za-z0-9:.+\-_ ,]{1,200}", str(m.get("value", "")))):
             raise ValueError(f"detector {did}: invalid value {m.get('value')!r}")
         if m["op"] == "has" and fields[m["field"]] != "array":
@@ -484,8 +515,13 @@ def validate_breach(doc):
     ids = [d.get("id") for d in dets]
     if len(ids) != len(set(ids)) or not all(ids):
         raise ValueError("every detector needs a unique id")
+    events = doc.get("events")
+    if events is not None:
+        if not isinstance(events, dict) or not all(EVENT_KEY.match(str(k)) and isinstance(v, dict) and 0 < len(str(v.get("text") or "").strip()) <= 120
+                                                   for k, v in events.items()):
+            raise ValueError("'events' must map event ids to {\"text\": what happened, at most 120 characters}")
     for d in dets:
-        validate_detector(d)
+        validate_detector(d, events)
     clocks = doc.get("clocks") or {}
     for k in ("cert_in_hours", "board_initial_hours", "principals_hours", "board_report_hours", "warn_hours"):
         if not isinstance(clocks.get(k), (int, float)) or not 0 < clocks[k] <= 720:
@@ -497,9 +533,9 @@ def validate_breach(doc):
 
 STORES = {
     "policy": {"file": "policy.json", "history": "history", "default": DEFAULT_POLICY, "validate": validate_policy,
-               "note": "Initial policy from the ShopSmart Customer Data Inventory"},
+               "note": "Initial policy"},
     "retention": {"file": "retention.json", "history": "retention_history", "default": DEFAULT_RETENTION, "validate": validate_retention,
-                  "note": "Initial retention schedule from the ShopSmart Customer Data Inventory"},
+                  "note": "Initial retention schedule"},
     "breach": {"file": "breach.json", "history": "breach_history", "default": DEFAULT_BREACH, "validate": validate_breach,
                "note": "Initial breach detectors and response clocks (DPDP Rules 2025, Rule 7)"},
 }
@@ -517,7 +553,8 @@ def read_doc(kind):
     if not f.exists():
         h.mkdir(parents=True, exist_ok=True)
         doc = json.loads(st["default"].read_text(encoding="utf-8"))
-        doc.update(version=1, updated_at=now_iso(), updated_by="system (default)", change_note=st["note"])
+        note = f"{st['note']} from {doc['source']}" if doc.get("source") and "(" not in st["note"] else st["note"]
+        doc.update(version=1, updated_at=now_iso(), updated_by="system (default)", change_note=note)
         write_tracked(f, json.dumps(doc, indent=2))
         write_tracked(h / "v1.json", json.dumps(doc, indent=2))
     return json.loads(f.read_text(encoding="utf-8"))
@@ -582,34 +619,21 @@ KIND_OF = {"policy": "policy", "retention-policy": "retention", "breach-policy":
 
 
 # ---------------------------------------------------------------- privacy-safe customer lookup
-EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}$")
+EMAIL_RE = shop_db.EMAIL_RE
 
 
 def lookup_customers(q):
-    """Exact email, or phone by its last 10 digits -> matching customer ids only.
-
-    The browser never receives emails or phones; staff type the full value they
-    already know and get back only the customer number. Partial or wildcard
-    queries are refused so the endpoint cannot be used to browse personal data.
-    """
-    q = (q or "").strip()
-    if EMAIL_RE.match(q):
-        kind = "email"
-        rows = shop_get("/customers", {"select": "id", "email": f"eq.{q}"})
-        if not rows and q != q.lower():
-            rows = shop_get("/customers", {"select": "id", "email": f"eq.{q.lower()}"})
-    else:
-        digits = re.sub(r"\D", "", q)
-        if len(digits) < 10 or re.search(r"[^\d\s+()\-]", q):
-            raise ValueError("Enter a full email address or a phone number with at least 10 digits.")
-        kind = "phone"
-        rows = shop_get("/customers", {"select": "id", "phone": f"like.*{digits[-10:]}"})
-    return kind, sorted({r["id"] for r in rows})
+    """Exact email, or phone by its last 10 digits -> matching people's ids only (shop_db.lookup_people)."""
+    return shop_db.lookup_people(DB, ENTITY_MAP, q)
 
 
 # ---------------------------------------------------------------- breach detection (NigraniAI logs, caller's token)
 def gr_get(table, params, token):
-    """Read NigraniAI with the signed-in user's own JWT, so its RLS policies apply."""
+    """Read NigraniAI with the signed-in user's own JWT, so its RLS policies apply.
+    With LOG_STORE=clickhouse, activity_logs comes from ClickHouse instead (log_store.py); callers have
+    already passed the route's access check."""
+    if table == "activity_logs" and log_store.enabled():
+        return log_store.select(list(params), CLIENT_ID)[0]
     url = f"{AUTH_URL}/rest/v1/{urllib.parse.quote(table)}?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"apikey": AUTH_ANON, "Authorization": f"Bearer {token}", "Accept-Profile": GR_SCHEMA})
     for attempt in range(3):
@@ -703,7 +727,7 @@ def run_detectors(doc, detectors, token):
             return {"error": f"NigraniAI answered {e.code}", "signals": []}
         except Exception as e:
             return {"error": f"{type(e).__name__}: {e}", "signals": []}
-    active = [d for d in detectors if d.get("enabled")]
+    active = [d for d in detectors if d.get("enabled") and not unmapped(d)]
     with ThreadPoolExecutor(max_workers=6) as pool:
         return since, dict(zip([d["id"] for d in active], pool.map(one, active)))
 
@@ -1834,6 +1858,9 @@ SERVICES = {
         "VerifyIntegrity": ("Read", "See the evidence ledger, verify that records weren't altered, and check an evidence pack", "server"),
         "ExportEvidence": ("Use", "Export an evidence pack for an auditor or the Data Protection Board", "server")}),
     "system": ("System status", {"ReadStatus": ("Read", "See service, database and AI status", "server")}),
+    "setup": ("Setup", {
+        "Read": ("Read", "See the setup wizard, its draft and the industry templates (root user only)", "server"),
+        "Write": ("Write", "Test a database connection, discover tables, save the draft and activate a client (root user only)", "server")}),
 }
 ALL_ACTIONS = [f"{s}:{a}" for s, (_, acts) in SERVICES.items() for a in acts]
 COND_KEYS = {"dpdp:CurrentTime": "date", "dpdp:IstHour": "number", "dpdp:IstWeekday": "string"}
@@ -1948,6 +1975,8 @@ def decide(email, action, at=None, iam=None, extra_docs=None):
     email = (email or "").lower()
     if email == ROOT_EMAIL:
         return "allow", "root user", None, "root"
+    if action.startswith("setup:"):           # onboarding a client: the root user only, whatever policies say
+        return "deny", "root user only", None, "setup"
     at = at or datetime.now(timezone.utc)
     iam = iam or read_iam()
     docs = [(iam["policies"][pid]["name"], iam["policies"][pid]["document"], via) for pid, via in policies_for(email, iam)]
@@ -2289,7 +2318,8 @@ def system_status():
     return {"client": {"name": CLIENT_NAME, "id": CLIENT_ID},
             "service": {"started_at": _started_at, "uptime_s": int(time.time() - _started_epoch), "port": PORT, "allowed_origins": sorted(ORIGINS)},
             "guardrail": {"url": AUTH_URL, "schema": GR_SCHEMA, "user_admin": bool(GR_SERVICE_KEY)},
-            "shop": {"url": SHOP_URL, "configured": bool(SHOP_URL and SHOP_KEY), "tables": len(_schema_cache["value"] or {}) or None},
+            "log_store": log_store.status(),
+            "shop": {"kind": DB.kind, "url": DB.public_url(), "configured": DB.configured(), "tables": DB.cached_table_count()},
             "ai": {"configured": bool(AI_KEY), "provider": "Groq" if "groq" in AI_BASE else "xAI", "model": ai_model() if AI_KEY else None, "context_chars": AI_CTX_CHARS},
             "stores": stores, "incidents": len(reg["incidents"]), "triaged_signals": len(reg["triage"]),
             "iam": {"policies": len(iam["policies"]), "groups": len(iam["groups"]), "users_with_access": len(iam["users"])},
@@ -3129,7 +3159,6 @@ threading.Thread(target=_integrity_daily, daemon=True).start()
 # processors without a contract. Reads only: shop schema and row counts (service key), log rows (the
 # user's own token). No values are read or stored, only names and counts.
 DATAMAP_FILE = DATA / "datamap.json"
-DEFAULT_DATAMAP = ROOT / "default_datamap.json"
 DATAMAP_WINDOW_DAYS = 30
 DATAMAP_ROW_CAP = 100000
 _datamap_lock = threading.Lock()
@@ -3137,8 +3166,6 @@ KIND_CATEGORY = {"credentials": "credentials", "financial / ID": "financial", "c
                  "name": "identity", "birth / age": "identity", "network": "device", "free text": "customer content",
                  "person link": "identifier"}
 LOG_CATEGORY = {"personal_data": "personal", "financial": "financial", "credentials": "credentials", "communication": "communication"}
-ERASURE_STEP_TABLES = {"anonymise_profile": "customers", "replace_email": "customers", "remove_phone": "customers", "marketing_off": "customers",
-                       "delete_addresses": "customer_addresses", "delete_wishlist": "customer_wishlist", "revoke_sessions": "auth_refresh_tokens"}
 GAP_WEIGHT = {"critical": 15, "high": 8, "medium": 3, "low": 1, "info": 0}
 MASKER_TIMESTAMP_FP = re.compile(r"time ?stamp\W{0,3}\[CARD\]", re.I)
 SOFT_CATEGORIES = {"identifier", "device", "customer content", "linked to a person"}   # not checked against the notice
@@ -3228,8 +3255,7 @@ def _gr_pages(table, params, token, cap=DATAMAP_ROW_CAP):
 
 def _row_count(table):
     try:
-        _, total = shop_get(f"/{urllib.parse.quote(table)}", {"limit": "0"}, count=True)
-        return total
+        return DB.count(table)
     except Exception:
         return None
 
@@ -3267,7 +3293,7 @@ def _dm_context(token):
         k = r.get("keep") or {}
         label = {"age": f"{r.get('action') or 'review'} after {k.get('n')} {k.get('unit')}", "legal_minimum": f"keep at least {k.get('n')} {k.get('unit')} (legal)",
                  "erasure": f"erase {k.get('n')} {k.get('unit')} after a request", "inactivity": f"review after {k.get('n')} {k.get('unit')} inactive"}.get(r.get("type"), r.get("type"))
-        targets = [r["table"]] if r.get("table") else [ERASURE_STEP_TABLES[s] for s in r.get("steps", []) if s in ERASURE_STEP_TABLES] if r.get("type") == "erasure" else \
+        targets = [r["table"]] if r.get("table") else shop_db.erasure_tables(ENTITY_MAP) if r.get("type") == "erasure" else \
                   [(policy.get("principal") or {}).get("table")] if r.get("type") == "inactivity" else []
         for t in dict.fromkeys(x for x in targets if x):
             retention_by.setdefault(t, []).append({"id": r.get("id"), "name": r.get("name"), "type": r.get("type"), "rule": label})
@@ -3397,8 +3423,8 @@ def _dm_compute(ctx, flows, actor, started, log_rows, truncated, since):
         mode = re.search(r"mode=(\w+)", rzp.get("message") or "")
         mode_txt = " (mode %s)" % mode.group(1) if mode else ""
         detected["razorpay"] = f"{rzp.get('service')} logs Razorpay events{mode_txt}, last {(rzp.get('logged_at') or '')[:10]}"
-    if SHOP_URL:
-        detected["supabase-shop"] = f"The shop database is hosted at {urllib.parse.urlparse(SHOP_URL).hostname}"
+    if DB.host():
+        detected["supabase-shop" if DB.kind == "supabase" else "database-host"] = f"The shop database is hosted at {DB.host()}"
     if AUTH_URL:
         detected["supabase-logs"] = f"Application logs are stored at {urllib.parse.urlparse(AUTH_URL).hostname}"
     procs = [dict(p) for p in cfg.get("processors") or []]
@@ -3709,18 +3735,11 @@ def read_pii():
 
 
 def _fk_map():
-    """Declared foreign keys from the API description, if the database has any."""
-    out = {}
+    """Declared foreign keys, if the database has any: {(table, column): "ref_table.ref_column"}."""
     try:
-        spec = shop_get("/", accept_openapi=True)
-        for t, d in (spec.get("definitions") or {}).items():
-            for c, p in (d.get("properties") or {}).items():
-                m = re.search(r"<fk table='([^']+)' column='([^']+)'", p.get("description") or "")
-                if m:
-                    out[(t, c)] = f"{m.group(1)}.{m.group(2)}"
+        return {(f["table"], f["column"]): f"{f['ref_table']}.{f['ref_column']}" for f in DB.foreign_keys()}
     except Exception:
-        pass
-    return out
+        return {}
 
 
 def pii_scan_columns(actor):
@@ -3733,7 +3752,7 @@ def pii_scan_columns(actor):
     fks = _fk_map()
     def sample(t):
         try:
-            return shop_get(f"/{urllib.parse.quote(t)}", {"select": "*", "limit": str(PII_SAMPLE)})
+            return DB.select(t, "*", limit=PII_SAMPLE)
         except Exception:
             return []
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -3758,7 +3777,7 @@ def pii_scan_columns(actor):
         # links: ids of tables about people, to infer links from the values when no foreign key is declared
         def ids_of(t):
             try:
-                return {str(r.get("id")) for r in shop_get(f"/{urllib.parse.quote(t)}", {"select": "id", "limit": "5000"}) if r.get("id") is not None}
+                return {str(r.get("id")) for r in DB.select(t, ["id"], limit=5000) if r.get("id") is not None}
             except Exception:
                 return set()
         # tables that ARE people (the principal, user / member / staff tables), the only targets links are inferred to
@@ -4561,7 +4580,7 @@ def central_report(kind="periodic"):
                                    "critical": dms.get("gaps_critical"), "high": dms.get("gaps_high")},
                        "integrity": {"ok": ig.get("ok"), "checked_at": ig.get("checked_at"), "problem_count": ig.get("problem_count")},
                        "breach": {"open": len(open_inc), "overdue": overdue}},
-            "services": {"uptime_s": int(time.time() - _started_epoch), "shop": bool(SHOP_URL and SHOP_KEY), "logs": bool(AUTH_URL),
+            "services": {"uptime_s": int(time.time() - _started_epoch), "shop": DB.configured(), "logs": bool(AUTH_URL),
                          "ai": {"configured": bool(AI_KEY), "provider": "Groq" if "groq" in AI_BASE else "xAI"},
                          "payments": {"online": bool(RZP_KEY_ID and RZP_SECRET), "test_mode": RZP_KEY_ID.startswith("rzp_test_")}}}
 
@@ -4615,7 +4634,7 @@ STORE_ACTIONS = {"policy": ("consent:ReadFindings", "consent:EditPolicy", "conse
                  "retention-policy": ("retention:ReadSchedule", "retention:EditSchedule", "retention:RestoreScheduleVersion"),
                  "breach-policy": ("breach:ReadSignals", "breach:EditDetectors", "breach:RestoreDetectorsVersion")}
 ROUTE_ACTIONS = [
-    ("GET", r"/api/(me|audit|ai/status|iam/catalog|dpdp-baseline)", None),
+    ("GET", r"/api/(me|audit|ai/status|iam/catalog|dpdp-baseline|client|capabilities)", None),
     ("GET", r"/api/iam", ("iam:ListUsers", "iam:ListPolicies")),
     ("POST", r"/api/iam/validate", ("iam:ListPolicies", "iam:ManagePolicies")),
     ("POST", r"/api/iam/simulate", "iam:SimulatePolicy"),
@@ -4638,6 +4657,7 @@ ROUTE_ACTIONS = [
     ("GET", r"/api/evidence", ("readiness:VerifyIntegrity", "readiness:Read")),
     ("GET", r"/api/datamap", ("datamap:Read", "readiness:Read")),
     ("GET", r"/api/pii", ("datamap:Read", "telemetry:ReadLogs", "readiness:Read")),
+    ("GET|HEAD", r"/api/logs/activity_logs", ("telemetry:ReadLogs", "dashboard:View", "breach:ReadSignals")),
     ("POST", r"/api/pii/scan", "datamap:Scan"),
     ("POST", r"/api/pii/logs", ("telemetry:ReadLogs", "datamap:Read")),
     ("PUT", r"/api/pii/feedback", "datamap:Edit"),
@@ -4661,6 +4681,10 @@ ROUTE_ACTIONS = [
     ("POST", r"/api/breach/signals/\w+/\w+", "breach:TriageSignal"),
     ("POST", r"/api/incidents", "breach:CreateIncident"),
     ("PUT", r"/api/incidents/BR-[\w-]+", "breach:UpdateIncident"),
+    ("GET", r"/api/setup/(state|templates|log-status|events|versions)", "setup:Read"),
+    ("POST", r"/api/setup/(test-db|discover|activate|dry-run|apply|rollback)", "setup:Write"),
+    ("POST", r"/api/setup/paths", "setup:Read"),
+    ("PUT", r"/api/setup/draft", "setup:Write"),
 ]
 
 
@@ -4675,9 +4699,318 @@ def required_action(method, path):
     return "deny:unknown-route"
 
 
+SETUP_MODE_ROUTE = re.compile(r"/api/(me|client|dpdp-baseline|iam/catalog|setup/[\w-]+)")   # what works before a client is set up
 IAM_USER_ROUTE = re.compile(r"/api/iam/users/([0-9a-f-]{36})(/access)?")
 IAM_POLICY_ROUTE = re.compile(r"/api/iam/policies/(pol-\d+)(?:/restore/(\d+))?")
 IAM_GROUP_ROUTE = re.compile(r"/api/iam/groups/(grp-\d+)")
+
+
+# ---------------------------------------------------------------- setup wizard (see setup_api.py)
+SETUP_DIR = DATA / "setup"
+_setup_lock = threading.Lock()
+
+
+def _setup_json(name):
+    f = SETUP_DIR / name
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+
+
+# Edit setup: once a client is set up, the wizard's routes work on an edit draft (data/setup/edit.json) and
+# POST /api/setup/apply replaces the client folder, keeping each version in data/setup/versions/.
+DRAFT_FILE = "draft.json" if SETUP_MODE else "edit.json"
+VERSIONS_DIR = SETUP_DIR / "versions"
+
+
+def current_as_draft():
+    """The client's setup as it is now, in the draft's shape (what Edit setup starts from)."""
+    files = setup_api.folder_files(CLIENT_CFG["dir"])
+    strip = lambda d: {k: v for k, v in (d or {}).items() if k != "config_version"}
+    fm = read_doc("policy").get("field_map") or {}
+    return {"step": 0, "client": strip(files.get("client.json")), "entity_map": strip(files.get("entity-map.json")),
+            "consent": {k: fm[k] for k in ("notice_version", "consented_at") if fm.get(k)},
+            "events": setup_api.current_events(baseline_of("breach")),
+            "log_mapping": strip(files.get("log-mapping.json")), "policy": {}, "retention": {}}
+
+
+def edit_draft(d):
+    """A saved edit draft, normalised, with what Edit setup can't change put back (client id, template, database)."""
+    draft = setup_api.normalise_draft(d)
+    draft["client"].update(client_id=CLIENT["client_id"], template=CLIENT["template"], database=dict(CLIENT["database"]))
+    return draft
+
+
+def edit_problems(draft):
+    problems = setup_api.check_draft(draft, setup_templates(), _setup_json("discover.json"))
+    return problems + setup_api.event_problems(draft.get("events"), setup_core()["breach"].get("events") or {})
+
+
+def setup_templates():
+    return client_config.load_templates(client_config.templates_dir(CLIENT_CFG))
+
+
+def setup_core():
+    """Rule parts every client starts with (consent rules R1-R8, detectors D1-D7, clocks, anomaly):
+    templates/_core/ when it exists, else the e-commerce template's starting files."""
+    root = client_config.templates_dir(CLIENT_CFG)
+    d = root / "_core" if (root / "_core" / "default_policy.json").exists() else root / "ecommerce"
+    return {k: json.loads((d / f"default_{k}.json").read_text(encoding="utf-8")) for k in ("policy", "breach", "datamap")}
+
+
+def setup_events():
+    """The events the detectors watch, for the wizard's "Pages and alerts" step: what each means, which detectors
+    need it, an example name and the name in the draft so far. An event left unnamed keeps its detectors off."""
+    core = setup_core()["breach"]
+    named = (_setup_json(DRAFT_FILE) or (current_as_draft() if not SETUP_MODE else {})).get("events") or {}
+    return {"events": [{"id": k, "text": v.get("text", ""), "example": v.get("example", ""), "name": named.get(k, ""),
+                        "detectors": [d["id"] for d in core.get("detectors") or [] if d.get("event") == k]}
+                       for k, v in (core.get("events") or {}).items()]}
+
+
+def setup_paths(body):
+    """Suggested link paths to one kind of person (wizard step 5), from the last scan's links."""
+    disc = _setup_json("discover.json")
+    if not disc:
+        raise setup_api.SetupError("scan the database first (Scan step)")
+    table, key = str(body.get("table") or ""), str(body.get("key") or "id")
+    names = {t["name"]: {c["name"] for c in t["columns"]} for t in disc.get("tables") or []}
+    if table not in names or key not in names[table]:
+        raise setup_api.SetupError(f"{table}.{key} was not found in the scanned database")
+    al = body.get("auth_link") if isinstance(body.get("auth_link"), dict) else None
+    if al and (al.get("table") not in names or al.get("id") not in names.get(al.get("table"), set())):
+        raise setup_api.SetupError("the sign-in table in auth_link was not found in the scanned database")
+    return {"person": f"{table}.{key}", "paths": setup_api.link_paths(disc, table, key, al)}
+
+
+def setup_dry_run(body, token):
+    """Wizard step 10: every page's reads run once on the real database with the saved draft, and the page
+    plan activation would give. Needs the connection again (it is never stored); nothing is written."""
+    d = _setup_json(DRAFT_FILE)
+    if not d:
+        raise setup_api.SetupError("save the wizard's draft first")
+    if SETUP_MODE:
+        draft = setup_api.normalise_draft(d)
+        problems, issues, sets, _ = setup_check(draft)
+    else:                                  # Edit setup: the live rules, with the draft's event names
+        draft, issues = edit_draft(d), []
+        problems = edit_problems(draft)
+        sets = {"retention": read_doc("retention"),
+                "breach": setup_api.name_events(baseline_of("breach"),
+                                                {k: v for k, v in (draft.get("events") or {}).items() if v}, keep_unnamed=True)}
+    if problems or issues:
+        return {"ready": False, "problems": problems + issues, "checks": [], "plan": None}
+    view = setup_api.entity_view(draft)
+    settings = setup_api.connector_settings(body)
+    conn = setup_api._connect(body)
+    try:
+        db = shop_db.ShopDB("", conn=conn, kind=settings["DB_KIND"])
+        checks = setup_api.dry_run_checks(db, view, draft.get("consent") or {}, erasure_labels(view), sets["retention"])
+        for c in checks:                                  # database errors may quote the connection settings
+            c["text"] = setup_api._scrub(c["text"], settings)
+        tables = next((len(db.schema()) for c in checks if c["id"] == "database" and c["ok"]), 0)
+    finally:
+        conn.close()
+    app, activity = log_facts(draft["client"], token, False)
+    p = view["people"][0]
+    events = sets["breach"].get("events") or {}
+    facts = {
+        "database": {"state": "connected" if tables else "error", "tables": tables,
+                     "kind": DB_NAMES.get(settings["DB_KIND"], settings["DB_KIND"])},
+        "app_logs": app, "db_logs": {"state": "off", "last_ago": None}, "db_activity": activity,
+        "people": (p.get("label") or {}).get("plural") or draft["client"]["principal_label"]["plural"],
+        "consent_mapping": bool((draft.get("consent") or {}).get("notice_version") or (draft.get("consent") or {}).get("consented_at")),
+        "erasure_columns": bool(p["erasure"].get("requested_at") or p["erasure"].get("erased_at")),
+        "activity_signals": bool(shop_db.links_of(view, p, "activity")),
+        "retention_rules": bool(sets["retention"].get("rules")),
+        "detectors": [{"id": x["id"], "source": x.get("source"),
+                       **({"event": events.get(x["event"], {}).get("text") or x["event"]} if unmapped(x) else {})}
+                      for x in sets["breach"].get("detectors") or []],
+    }
+    plan = page_plan.build_plan(facts, now_iso(), "activate")
+    return {"ready": all(c["ok"] for c in checks), "problems": [], "checks": checks, "plan": plan}
+
+
+def setup_state():
+    if not SETUP_MODE:
+        out = {k: v for k, v in (_setup_json(DRAFT_FILE) or current_as_draft()).items() if k not in ("saved_by",)}
+        index = setup_api.versions_index(VERSIONS_DIR)
+        return {**out, "mode": "edit", "edited": bool(_setup_json(DRAFT_FILE)), "discover": _setup_json("discover.json"),
+                "version": index[-1]["version"] if index else 1, "done": True}
+    d = _setup_json("draft.json")
+    if not d:
+        return {"step": 0, "client": {}, "entity_map": {}, "consent": {}, "policy": {}, "retention": {}, "log_mapping": {}, "done": False}
+    out = {k: v for k, v in d.items() if k not in ("activated", "saved_by")}
+    out["discover"] = _setup_json("discover.json")          # table and column names only, for resuming
+    out["done"] = bool(d.get("activated"))
+    if d.get("activated"):
+        out["activated"] = {"at": d["activated"]["at"], "client_dir": f"clients/{Path(d['activated']['client_dir']).name}"}
+    return out
+
+
+def setup_check(draft):
+    """(problems, baseline issues, rule sets, "reference" | "template") for a draft."""
+    tpls = setup_templates()
+    tpl = next((t for t in tpls if t["id"] == draft["client"]["template"]), None)
+    discovered = _setup_json("discover.json")
+    problems = setup_api.check_draft(draft, tpls, discovered)
+    if not tpl or problems:
+        return problems or ["choose an industry template"], [], None, None
+    core = setup_core()
+    problems += setup_api.event_problems(draft.get("events"), core["breach"].get("events") or {})
+    if problems:
+        return problems, [], None, None
+    tdir = client_config.templates_dir(CLIENT_CFG) / tpl["id"]
+    sets, source = setup_api.starting_rules(draft, tpl, tdir, discovered, core)
+    floor = sets if source == "reference" else setup_api.build_rule_sets({**draft, "policy": {}, "retention": {}}, tpl, discovered, core)
+    for kind, check in (("policy", validate_policy), ("retention", validate_retention), ("breach", validate_breach)):
+        try:
+            check(sets[kind])
+        except ValueError as e:
+            problems.append(f"{kind}: {e}")
+    return problems, setup_api.baseline_problems(sets, floor), sets, source
+
+
+def setup_save_draft(body, user):
+    if not SETUP_MODE:
+        draft = edit_draft(body)
+        problems = edit_problems(draft)
+        with _setup_lock:
+            write_tracked(SETUP_DIR / DRAFT_FILE, json.dumps({**draft, "saved_at": now_iso(), "saved_by": user}, indent=1))
+        audit(user, "setup.edit_draft", f"step {draft['step']}")
+        return {"saved": True, "baseline": {"ok": True, "issues": []}, "problems": problems,
+                "checked_against_scan": bool(_setup_json("discover.json"))}
+    draft = setup_api.normalise_draft(body)
+    problems, issues, _, source = setup_check(draft)
+    with _setup_lock:
+        SETUP_DIR.mkdir(parents=True, exist_ok=True)
+        old = _setup_json("draft.json") or {}
+        if old.get("activated"):
+            draft["activated"] = old["activated"]
+        write_tracked(SETUP_DIR / "draft.json", json.dumps({**draft, "saved_at": now_iso(), "saved_by": user}, indent=1))
+    audit(user, "setup.draft", f"step {draft['step']}, {draft['client']['name'] or 'unnamed'}")
+    return {"saved": True, "baseline": {"ok": not issues, "issues": issues}, "problems": problems, "rules_from": source}
+
+
+SETUP_WRITES_ENV = os.getenv("NIGRANI_SETUP_WRITES_ENV", "").strip() == "1"     # demo copies only
+
+
+def setup_activate(user, body=None):
+    with _setup_lock:
+        d = _setup_json("draft.json")
+        if not d:
+            raise setup_api.SetupError("save the wizard's draft first")
+        if d.get("activated"):
+            raise setup_api.SetupError(f"already activated as clients/{Path(d['activated']['client_dir']).name}")
+        draft = setup_api.normalise_draft(d)
+        problems, issues, sets, _ = setup_check(draft)
+        if problems or issues:
+            raise setup_api.SetupError("not activated: " + "; ".join((problems + issues)[:8]))
+        conn = (body or {}).get("connection") if SETUP_WRITES_ENV else None
+        settings = None
+        if conn:                                   # demo copy: check the connection again before storing it
+            settings = setup_api.connector_settings(conn)
+            r = setup_api.test_db(conn)
+            if not r.get("ok"):
+                raise setup_api.SetupError("not activated: the database connection failed: " + " ".join(r.get("problems") or []))
+            if r.get("read_only") is not True and not (body or {}).get("acknowledged_full_access"):
+                raise setup_api.SetupError("not activated: this database login can write; confirm on Connect database that NigraniAI only reads")
+        target = setup_api.write_client(Path(CLIENT_CFG["dir"]).parent, draft, sets)
+        d["activated"] = {"at": now_iso(), "by": user, "client_dir": str(target)}
+        write_tracked(SETUP_DIR / "draft.json", json.dumps(d, indent=1))
+        if settings:
+            updates = setup_api.env_updates(draft, target, ROOT.parent, settings)
+            setup_api.write_env(ROOT.parent / ".env", updates)
+            os.environ.update(updates)             # the restart keeps this process's environment, and load_env() never overrides it
+    audit(user, "setup.activate", f"wrote {target.name}" + ("; connection saved to .env (demo copy), restarting" if settings else "")
+          + ("; full-access database key accepted by the admin" if (body or {}).get("acknowledged_full_access") else ""))
+    rel = os.path.relpath(target, ROOT.parent)
+    if settings:                                   # start again as the new client (same process id, fresh state)
+        _restart_soon()
+        return {"activated": True, "client_dir": rel.replace(os.sep, "/"), "version": 1, "restarting": True,
+                "next": "The connection was saved in this copy's .env; the service is restarting as the new client."}
+    return {"activated": True, "client_dir": rel.replace(os.sep, "/"), "version": 1,
+            "env_lines": setup_api.env_lines(draft, target, ROOT.parent),
+            "next": "Add these lines to the new client's dashboard/.env (with its read-only database settings), then start "
+                    "its copy of NigraniAI: version 1 of each rule set is created from the client folder on first start."}
+
+
+def _restart_soon():
+    threading.Timer(1.5, lambda: os.execv(sys.executable, [sys.executable] + sys.argv)).start()
+
+
+def _keep_first_version(current, user):
+    """Before the first change, the folder as it was becomes version 1."""
+    if not setup_api.versions_index(VERSIONS_DIR):
+        VERSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        setup_api.save_version(VERSIONS_DIR, current, {"by": user, "note": "The setup before the first edit"})
+
+
+def setup_apply(user, body):
+    """Edit setup: the saved edit draft becomes the client folder, as a new version; the service restarts."""
+    with _setup_lock:
+        d = _setup_json(DRAFT_FILE)
+        if not d:
+            raise setup_api.SetupError("save the changes first (PUT /api/setup/draft)")
+        draft = edit_draft(d)
+        problems = edit_problems(draft)
+        if problems:
+            raise setup_api.SetupError("not applied: " + "; ".join(problems[:8]))
+        current = setup_api.folder_files(CLIENT_CFG["dir"])
+        new = setup_api.edited_files(current, draft, baseline_of("breach"))
+        if new == current:
+            raise setup_api.SetupError("nothing changed")
+        policy, dm = read_doc("policy"), read_datamap()["config"]
+        before = set(setup_api.rules_to_review(ENTITY_MAP, policy, dm))     # gaps that were there already aren't news
+        review = [x for x in setup_api.rules_to_review(setup_api.entity_view(draft), policy, dm) if x not in before]
+        _keep_first_version(current, user)
+        setup_api.write_folder(CLIENT_CFG["dir"], new, client_config.templates_dir(CLIENT_CFG))
+        note = str((body or {}).get("note") or "").strip()[:200] or "Edit setup"
+        entry = setup_api.save_version(VERSIONS_DIR, new, {"by": user, "note": note})
+        (SETUP_DIR / DRAFT_FILE).unlink(missing_ok=True)
+    audit(user, "setup.apply", f"version {entry['version']}: {len(entry['changes'])} changes; restarting")
+    _restart_soon()
+    return {"applied": True, "version": entry["version"], "changes": entry["changes"], "review": review, "restarting": True}
+
+
+def setup_versions():
+    index = setup_api.versions_index(VERSIONS_DIR)
+    return {"current": index[-1]["version"] if index else 1, "versions": list(reversed(index))}
+
+
+def setup_rollback(user, body):
+    """Copy an earlier version back into the client folder, recorded as a new version; the service restarts."""
+    try:
+        n = int((body or {}).get("version"))
+    except (TypeError, ValueError):
+        raise setup_api.SetupError("say which version to go back to")
+    with _setup_lock:
+        index = setup_api.versions_index(VERSIONS_DIR)
+        if not any(v["version"] == n for v in index):
+            raise setup_api.SetupError(f"there is no version {n}")
+        if n == index[-1]["version"]:
+            raise setup_api.SetupError(f"version {n} is the current one")
+        files = setup_api.folder_files(VERSIONS_DIR / str(n))
+        setup_api.write_folder(CLIENT_CFG["dir"], files, client_config.templates_dir(CLIENT_CFG))
+        entry = setup_api.save_version(VERSIONS_DIR, files, {"by": user, "note": f"Rolled back to version {n}", "restored": n})
+    audit(user, "setup.rollback", f"to version {n}, now version {entry['version']}; restarting")
+    _restart_soon()
+    return {"rolled_back": True, "version": entry["version"], "changes": entry["changes"], "restarting": True}
+
+
+def log_status(token):
+    """Proof that logs are arriving: the newest line and the count over the last 24 hours."""
+    since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
+    if log_store.enabled():
+        last = log_store.select([("select", "logged_at"), ("order", "logged_at.desc"), ("limit", "1")], CLIENT_ID)[0]
+        n = log_store.select([("select", "id"), ("logged_at", f"gte.{since}"), ("limit", "1")], CLIENT_ID, count=True)[1]
+    else:
+        last = gr_get("activity_logs", [("select", "logged_at"), ("order", "logged_at.desc"), ("limit", "1")], token)
+        url = f"{AUTH_URL}/rest/v1/activity_logs?" + urllib.parse.urlencode([("select", "id"), ("logged_at", f"gte.{since}")])
+        req = urllib.request.Request(url, method="HEAD", headers={"apikey": AUTH_ANON, "Authorization": f"Bearer {token}",
+                                                                 "Accept-Profile": GR_SCHEMA, "Prefer": "count=exact"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            n = int((r.headers.get("Content-Range") or "*/0").rsplit("/", 1)[-1] or 0)
+    return {"source": CLIENT["logs"]["source"], "store": log_store.settings()["store"],
+            "last_line_at": last[0]["logged_at"] if last else None, "lines_24h": n}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -4692,8 +5025,9 @@ class Handler(BaseHTTPRequestHandler):
         if origin in ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-            self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, apikey, Prefer, Accept-Profile")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, PUT, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Expose-Headers", "Content-Range")
 
     def send(self, code, body):
         data = json.dumps(body).encode()
@@ -4716,15 +5050,66 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("request too large")
         return json.loads(self.rfile.read(n) or b"{}")
 
+    def setup_route(self, method, p):
+        """/api/setup/* (root user only: see decide())."""
+        user = self.guard()
+        if not user:
+            return
+        try:
+            if method == "GET" and p == "/api/setup/state":
+                return self.send(200, setup_state())
+            if method == "GET" and p == "/api/setup/templates":
+                return self.send(200, setup_templates())
+            if method == "GET" and p == "/api/setup/events":
+                return self.send(200, setup_events())
+            if method == "GET" and p == "/api/setup/log-status":
+                return self.send(200, log_status(self.token()))
+            if method == "POST" and p == "/api/setup/paths":
+                return self.send(200, setup_paths(self.body()))
+            if method == "POST" and p == "/api/setup/dry-run":
+                return self.send(200, setup_dry_run(self.body(), self.token()))
+            if method == "POST" and p == "/api/setup/test-db":
+                return self.send(200, setup_api.test_db(self.body()))
+            if method == "POST" and p == "/api/setup/discover":
+                return self.send(200, setup_api.discover(self.body(), DATA, client_config.templates_dir(CLIENT_CFG)))
+            if method == "PUT" and p == "/api/setup/draft":
+                return self.send(200, setup_save_draft(self.body(), user))
+            if method == "POST" and p == "/api/setup/activate":
+                return self.send(200, setup_activate(user, self.body()))
+            if method == "POST" and p == "/api/setup/apply":
+                return self.send(200, setup_apply(user, self.body()))
+            if method == "POST" and p == "/api/setup/rollback":
+                return self.send(200, setup_rollback(user, self.body()))
+            if method == "GET" and p == "/api/setup/versions":
+                return self.send(200, setup_versions())
+            return self.send(404, {"error": "no such setup route"})
+        except (setup_api.SetupError, client_config.ConfigError, json.JSONDecodeError) as e:
+            return self.send(400, {"error": str(e)})
+
     def guard(self, *_):
         """Authenticate, then authorise the route's action (see ROUTE_ACTIONS): deny unless allowed."""
-        user = verify_user(self.headers.get("Authorization"))
+        try:
+            user = verify_user(self.headers.get("Authorization"))
+        except AuthUnavailable as e:
+            sys.stderr.write(f"[consent] cannot reach the sign-in service at {AUTH_URL}: {e}\n")
+            self.send(503, {"error": "The dashboard can't reach its sign-in service (Supabase). Check this computer's "
+                                     "internet connection, VPN or firewall, then try again.", "auth_unreachable": True})
+            return None
         if not user:
             self.send(401, {"error": "Sign in to the dashboard first."})
             return None
         path = urllib.parse.urlparse(self.path).path
+        if SETUP_MODE and not SETUP_MODE_ROUTE.fullmatch(path):
+            self.send(409, {"error": "Finish the Setup wizard first: no client is set up yet.", "setup_required": True})
+            return None
+        if not SETUP_MODE and path == "/api/setup/activate":     # a live client is changed through Edit setup (apply)
+            self.send(409, {"error": "This system is already set up. Change it through Edit setup."})
+            return None
+        if SETUP_MODE and path in ("/api/setup/apply", "/api/setup/rollback", "/api/setup/versions"):
+            self.send(409, {"error": "Nothing is set up yet: finish the Setup wizard first."})
+            return None
         need = required_action(self.command, path)
-        if time.time() - _tick_at[0] > 30:     # close finished billing cycles, apply overdue limits
+        if time.time() - _tick_at[0] > 30 and not SETUP_MODE:     # close finished billing cycles, apply overdue limits
             _tick_at[0] = time.time()
             try:
                 billing_tick()
@@ -4746,12 +5131,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path)
         if path.path == "/api/health":
-            return self.send(200, {"ok": True, "shop_configured": bool(SHOP_URL and SHOP_KEY)})
+            return self.send(200, {"ok": True, "shop_configured": DB.configured(), "log_store": log_store.settings()["store"],
+                                   "setup_required": SETUP_MODE})
         if path.path == "/api/billing":
             return self.billing("GET", path.path)
+        if path.path.startswith("/api/setup/"):
+            return self.setup_route("GET", path.path)
         user = self.guard()
         if not user:
             return
+        if path.path == "/api/logs/activity_logs":
+            return self.logs(path.query)
         try:
             if path.path == "/api/readiness":
                 return self.send(200, {"history": read_readiness()[-20:]})
@@ -4763,6 +5153,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, datamap_view())
             if path.path == "/api/pii":
                 return self.send(200, pii_view())
+            if path.path == "/api/client":
+                return self.send(200, client_config.public_profile(CLIENT_CFG))
+            if path.path == "/api/capabilities":
+                return self.send(200, capabilities(self.token()))
+            if path.path == "/api/me" and SETUP_MODE:
+                return self.send(200, {"email": user, "root": user == ROOT_EMAIL, "client": {"name": "", "id": ""},
+                                       "allowed": ["setup:Read", "setup:Write"] if user == ROOT_EMAIL else [],
+                                       "billing": None, "policies": [], "ai_left": 0, "usage_alerts": [], "setup_required": True})
             if path.path == "/api/me":
                 eff = effective(user)
                 return self.send(200, {"email": user, "root": user == ROOT_EMAIL, "allowed": [a for a, d in eff.items() if d == "allow"],
@@ -4864,8 +5262,50 @@ class Handler(BaseHTTPRequestHandler):
     def token(self):
         return (self.headers.get("Authorization") or "")[7:]
 
+    def do_HEAD(self):
+        """Only for counting logs (Prefer: count=exact), as Log Telemetry does against Supabase."""
+        path = urllib.parse.urlparse(self.path)
+        if path.path != "/api/logs/activity_logs":
+            self.send_response(404)
+            self.cors()
+            self.end_headers()
+            return
+        if self.guard():
+            self.logs(path.query, head=True)
+
+    def logs(self, query, head=False):
+        """activity_logs in PostgREST syntax, answered from ClickHouse (log_store.py). Only with LOG_STORE=clickhouse:
+        otherwise the pages read Supabase directly and this route is not used."""
+        if not log_store.enabled():
+            return self.send(409, {"error": "Logs are read from Supabase (LOG_STORE is not clickhouse)."})
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        if head:
+            pairs.append(("limit", "0"))           # only the count is wanted
+        want_count = "count=exact" in (self.headers.get("Prefer") or "")
+        try:
+            rows, total = log_store.select(pairs, CLIENT_ID, count=want_count or head)
+        except log_store.QueryError as e:
+            return self.send(400, {"message": str(e)})
+        except Exception as e:
+            sys.stderr.write(f"[consent] log store read failed: {e}\n")
+            return self.send(502, {"message": "The log store (ClickHouse) is not answering."})
+        offset = int(dict(pairs).get("offset") or 0)
+        data = b"" if head else json.dumps(rows, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.cors()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        if want_count or head:
+            self.send_header("Content-Range", log_store.content_range(rows, total, offset))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
     def do_PUT(self):
         p = urllib.parse.urlparse(self.path).path
+        if p.startswith("/api/setup/"):
+            return self.setup_route("PUT", p)
         if p.startswith("/api/iam/"):
             return self.iam_write("PUT", p)
         if p.startswith("/api/billing/"):
@@ -4943,6 +5383,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, {"error": str(e)})
         if p.startswith("/api/billing/"):
             return self.billing("POST", p)
+        if p.startswith("/api/setup/"):
+            return self.setup_route("POST", p)
         if p in ("/api/pii/scan", "/api/pii/logs"):
             user = self.guard()
             if not user:
@@ -5211,10 +5653,18 @@ def main():
             return cli(sys.argv[1:])
         except ValueError as e:
             sys.exit(f"Error: {e}")
-    missing = [k for k, v in {"SHOP_SUPABASE_URL": SHOP_URL, "SHOP_SUPABASE_SERVICE_KEY": SHOP_KEY,
-                              "SUPABASE_URL": AUTH_URL, "GUARDRAIL_ANON_KEY": AUTH_ANON}.items() if not v]
+    needed = {"SUPABASE_URL": AUTH_URL, "GUARDRAIL_ANON_KEY": AUTH_ANON}
+    if not SETUP_MODE:
+        needed.update(DB.required_settings())          # only the settings of the client's kind of database
+    missing = [k for k, v in needed.items() if not v]
     if missing:
         sys.exit(f"Missing in .env: {', '.join(missing)}")
+    if SETUP_MODE:
+        print(f"[consent] no client folder at {CLIENT_CFG['dir']}: starting in SETUP MODE. Sign in as the root user "
+              f"({ROOT_EMAIL}) and open Setup; only sign-in and the wizard work until a client is activated.", flush=True)
+        print(f"[consent] listening on http://localhost:{PORT}  (allowed origins: {', '.join(sorted(ORIGINS))})", flush=True)
+        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+        return
     read_doc("policy")
     read_doc("retention")
     read_doc("breach")

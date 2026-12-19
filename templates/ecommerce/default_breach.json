@@ -6,6 +6,10 @@
   "clocks": { "cert_in_hours": 6, "board_initial_hours": 24, "principals_hours": 48, "board_report_hours": 72, "warn_hours": 12 },
   "lookback_days": 7,
   "anomaly": { "enabled": true, "sensitivity": "medium", "bucket_minutes": 10, "min_history": 12, "auto_open": false },
+  "events": {
+    "list_viewed": { "text": "A staff member opened the full list of people at once", "example": "CUSTOMER_LIST_VIEWED" },
+    "retention_job_failed": { "text": "An erasure or retention job failed", "example": "retention_sweep_failed" }
+  },
   "detectors": [
     {
       "id": "D1", "enabled": true, "name": "Burst of failed sign-ins",
@@ -44,7 +48,7 @@
       "ref": "DPDP Act 2023 · s.8(5) · CERT-In: data breach / data leak"
     },
     {
-      "id": "D5", "enabled": true, "name": "Staff opened the full customer list",
+      "id": "D5", "enabled": true, "name": "Staff opened the full customer list", "event": "list_viewed",
       "category": "confidentiality", "severity": "low", "auto_open": false,
       "source": "activity_logs", "match": [{ "field": "event", "op": "eq", "value": "CUSTOMER_LIST_VIEWED" }],
       "measure": "count", "threshold": 1, "window": { "n": 1, "unit": "hours" }, "group_by": "actor_ref",
@@ -62,7 +66,7 @@
       "ref": "DPDP Act 2023 · s.2(u) (alteration, loss of access)"
     },
     {
-      "id": "D7", "enabled": true, "name": "Erasure and retention jobs are failing",
+      "id": "D7", "enabled": true, "name": "Erasure and retention jobs are failing", "event": "retention_job_failed",
       "category": "integrity", "severity": "medium", "auto_open": false,
       "source": "activity_logs", "match": [{ "field": "event", "op": "eq", "value": "retention_sweep_failed" }],
       "measure": "count", "threshold": 3, "window": { "n": 1, "unit": "hours" }, "group_by": "service",
